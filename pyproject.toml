@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paperpipe"
+version = "2.0.0"
+description = "Pure-Python universal academic paper discovery, multi-channel OA/CARSI/WebVPN/CN downloading, tiered parsing, and RAG-ready archival engine."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.34.0",
+    "pydantic>=2.10.0",
+    "httpx>=0.28.0",
+    "beautifulsoup4>=4.12.0",
+    "feedparser>=6.0.11",
+    "typer>=0.15.0",
+    "mcp>=1.12.0,<3.0",
+    "pymupdf>=1.24.0",
+    "pymupdf4llm>=0.0.17,<2.0",
+    "jsonschema>=4.23.0",
+    "cryptography>=42.0.0",
+    "truststore>=0.10.0",
+    "patchright>=1.50.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+paperpipe = "paperpipe.interfaces.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["paperpipe*"]
+
+[tool.setuptools.package-data]
+paperpipe = [
+    "auth/data/*.json",
+    "auth/federations/builtin/*.json",
+    "download/publishers/*.json",
+    "download/publishers/builtin/*.json",
+    "interfaces/web/*",
+    "discovery/venue-ranks.json",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live: tests that require real external network or institutional sessions on the target host",
+    "browser: isolated actual-browser workbench tests without external providers",
+]

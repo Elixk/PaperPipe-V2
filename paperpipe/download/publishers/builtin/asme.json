@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "profile": {
+    "name": "ASME",
+    "aliases": [
+      "asme",
+      "asme-digital-collection",
+      "american-society-of-mechanical-engineers"
+    ],
+    "doi_prefixes": [
+      "10.1115"
+    ],
+    "base_domains": [
+      "asmedigitalcollection.asme.org",
+      "asme.org"
+    ],
+    "sample_dois": [
+      "10.1115/1.4063400"
+    ],
+    "article_url_template": "https://doi.org/{doi}",
+    "pdf_url_templates": [],
+    "pdf_source_path_templates": [],
+    "success_url_markers": [
+      "asmedigitalcollection.asme.org/"
+    ],
+    "auth_url_markers": [
+      "/sign-in",
+      "/login",
+      "/saml/",
+      "/sso/",
+      "login.openathens.net"
+    ],
+    "sso_text_markers": [
+      "sign in through your institution",
+      "institutional login",
+      "access through your institution",
+      "shibboleth"
+    ],
+    "pdf_url_markers": [
+      "/article-pdf/",
+      "/pdf/",
+      ".pdf"
+    ],
+    "pdf_link_text_markers": [
+      "pdf",
+      "download pdf"
+    ],
+    "supplementary_url_markers": [
+      "article-supplement",
+      "supplementary",
+      "suppl"
+    ],
+    "institution_input_selectors": [
+      "input[type='search']",
+      "input[name='institution']"
+    ],
+    "institution_result_selectors": [],
+    "platform": "silverchair",
+    "tier": "gxu_m2_new",
+    "category": "journal",
+    "carsi_entry_url": "https://asmedigitalcollection.asme.org/sign-in",
+    "reader_trap_markers": [
+      "/article-abstract/"
+    ],
+    "no_entitlement_markers": [
+      "you do not currently have access",
+      "purchase pdf",
+      "get access",
+      "subscribe",
+      "buy this article"
+    ]
+  }
+}

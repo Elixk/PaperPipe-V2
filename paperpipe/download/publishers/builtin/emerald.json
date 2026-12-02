@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "profile": {
+    "name": "Emerald",
+    "aliases": [
+      "emerald",
+      "emerald-insight",
+      "emeraldinsight",
+      "emerald-publishing"
+    ],
+    "doi_prefixes": [
+      "10.1108"
+    ],
+    "base_domains": [
+      "www.emerald.com",
+      "emerald.com",
+      "www.emeraldinsight.com"
+    ],
+    "sample_dois": [
+      "10.1108/IMDS-01-2024-0001"
+    ],
+    "article_url_template": "https://www.emerald.com/insight/content/doi/{doi}/full/html",
+    "pdf_url_templates": [
+      "https://www.emerald.com/insight/content/doi/{doi}/full/pdf"
+    ],
+    "pdf_source_path_templates": [
+      {
+        "domain": "www.emerald.com",
+        "path_prefix": "/insight/content/doi/",
+        "path_template": "/insight/content/doi/{doi}/full/pdf"
+      }
+    ],
+    "success_url_markers": [
+      "emerald.com/insight/content/doi/"
+    ],
+    "auth_url_markers": [
+      "/insight/login",
+      "/Shibboleth.sso",
+      "/saml/",
+      "/sso/",
+      "login.openathens.net",
+      "wayf"
+    ],
+    "sso_text_markers": [
+      "access through your institution",
+      "institutional login",
+      "sign in via your institution",
+      "shibboleth"
+    ],
+    "pdf_url_markers": [
+      "/full/pdf",
+      "/pdf/",
+      ".pdf"
+    ],
+    "pdf_link_text_markers": [
+      "pdf",
+      "download pdf"
+    ],
+    "supplementary_url_markers": [
+      "supplementary",
+      "suppl_file"
+    ],
+    "institution_input_selectors": [
+      "input#institution",
+      "input[placeholder*='institution' i]",
+      "input[type='search']"
+    ],
+    "institution_result_selectors": [],
+    "platform": "emerald",
+    "tier": "gxu_m2_new",
+    "category": "journal",
+    "carsi_entry_url": "https://www.emerald.com/insight/Shibboleth.sso/Login",
+    "reader_trap_markers": [
+      "/full/html",
+      "/full/xml"
+    ],
+    "no_entitlement_markers": [
+      "you do not currently have access",
+      "subscribe or purchase",
+      "buy this article",
+      "rent or purchase"
+    ]
+  }
+}

@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "profile": {
+    "name": "EBSCOhost",
+    "aliases": [
+      "ebscohost",
+      "ebsco",
+      "ebsco-asc",
+      "ebsco-bsc",
+      "ebsco-fss"
+    ],
+    "doi_prefixes": [],
+    "base_domains": [
+      "search.ebscohost.com",
+      "web.s.ebscohost.com",
+      "web.p.ebscohost.com",
+      "research.ebsco.com"
+    ],
+    "sample_dois": [],
+    "article_url_template": "https://search.ebscohost.com/login.aspx?direct=true&AN={doi_suffix}",
+    "pdf_url_templates": [],
+    "pdf_source_path_templates": [],
+    "success_url_markers": [
+      "ebscohost.com/ehost/",
+      "ebscohost.com/login.aspx?direct=true",
+      "research.ebsco.com/"
+    ],
+    "auth_url_markers": [
+      "authtype=shib",
+      "authtype=uid",
+      "/saml/",
+      "/sso/",
+      "login.openathens.net",
+      "wayf"
+    ],
+    "sso_text_markers": [
+      "institutional login",
+      "sign in through your institution",
+      "shibboleth",
+      "carsi"
+    ],
+    "pdf_url_markers": [
+      "pdfviewer",
+      "contentprovider",
+      "/pdf/",
+      ".pdf"
+    ],
+    "pdf_link_text_markers": [
+      "pdf full text",
+      "download pdf",
+      "pdf"
+    ],
+    "supplementary_url_markers": [
+      "supplementary",
+      "suppl"
+    ],
+    "institution_input_selectors": [
+      "input[type='search']",
+      "input[name='institution']"
+    ],
+    "institution_result_selectors": [],
+    "platform": "ebsco",
+    "tier": "gxu_m2_new",
+    "category": "aggregator",
+    "carsi_entry_url": "https://search.ebscohost.com/login.aspx?authtype=shib",
+    "reader_trap_markers": [
+      "htmlviewer",
+      "ehost/detail"
+    ],
+    "no_entitlement_markers": [
+      "full text is not available",
+      "no full text available",
+      "linked full text not available",
+      "request this item through interlibrary loan"
+    ]
+  }
+}

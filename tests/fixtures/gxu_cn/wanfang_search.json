@@ -1,0 +1,54 @@
+{
+  "hits": [
+    {
+      "Id": "wf_perio_2025_001",
+      "ResourceType": "periodical",
+      "Title": "基于多源遥感的甘蔗倒伏智能识别方法",
+      "Creator": ["赵四", "孙五"],
+      "PeriodicalTitle": "农业工程学报",
+      "PublishYear": 2025,
+      "Doi": "10.3969/j.issn.1002-6819.2025.03.012",
+      "Abstract": "提出融合Sentinel-2与无人机影像的甘蔗倒伏智能识别模型。"
+    },
+    {
+      "Id": "wf_thesis_2024_002",
+      "ResourceType": "thesis",
+      "Title": "糖料蔗机械化收获智能控制研究",
+      "Creator": ["周六"],
+      "PeriodicalTitle": "广西大学",
+      "PublishYear": 2024,
+      "Doi": "",
+      "Abstract": "研究糖料蔗机械化收获过程中的切割高度自适应控制。"
+    },
+    {
+      "Id": "wf_conf_2025_003",
+      "ResourceType": "conference",
+      "Title": "热带农业大数据平台架构设计",
+      "Creator": ["吴七"],
+      "PeriodicalTitle": "中国农业信息化年会论文集",
+      "PublishYear": 2025,
+      "Doi": "",
+      "Abstract": "探讨热带农业物联网与遥感数据融合平台。"
+    },
+    {
+      "Id": "wf_patent_2025_004",
+      "ResourceType": "patent",
+      "Title": "一种甘蔗糖分近红外快速检测装置",
+      "Creator": ["郑八"],
+      "PeriodicalTitle": "中国发明专利",
+      "PublishYear": 2025,
+      "Doi": "",
+      "Abstract": "公开了一种便携式甘蔗糖分无损检测系统。"
+    },
+    {
+      "Id": "wf_tech_2025_005",
+      "ResourceType": "tech",
+      "Title": "广西蔗糖产业绿色低碳发展科技报告",
+      "Creator": ["冯九"],
+      "PeriodicalTitle": "国家科技报告服务系统",
+      "PublishYear": 2025,
+      "Doi": "",
+      "Abstract": "分析制糖循环经济与碳减排关键路径。"
+    }
+  ]
+}

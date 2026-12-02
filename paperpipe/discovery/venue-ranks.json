@@ -1,0 +1,118 @@
+[
+  {
+    "kind": "journal",
+    "venue": "Journal of Machine Learning Research",
+    "aliases": [
+      "JMLR"
+    ],
+    "disciplines": [
+      "computer_science"
+    ],
+    "rank": "A",
+    "source": "中国计算机学会 · 人工智能目录",
+    "version": "官网快照 2026-12-02",
+    "url": "https://www.ccf.org.cn/Academic_Evaluation/AI/",
+    "eligible": true
+  },
+  {
+    "kind": "journal",
+    "venue": "IEEE Transactions on Pattern Analysis and Machine Intelligence",
+    "aliases": [
+      "TPAMI"
+    ],
+    "disciplines": [
+      "computer_science"
+    ],
+    "rank": "A",
+    "source": "中国计算机学会 · 人工智能目录",
+    "version": "官网快照 2026-12-02",
+    "url": "https://www.ccf.org.cn/Academic_Evaluation/AI/",
+    "eligible": true
+  },
+  {
+    "kind": "conference",
+    "venue": "Conference on Neural Information Processing Systems",
+    "aliases": [
+      "NeurIPS",
+      "Advances in Neural Information Processing Systems"
+    ],
+    "disciplines": [
+      "computer_science"
+    ],
+    "rank": "A",
+    "source": "中国计算机学会 · 人工智能目录",
+    "version": "官网快照 2026-12-02",
+    "url": "https://www.ccf.org.cn/Academic_Evaluation/AI/",
+    "eligible": true
+  },
+  {
+    "kind": "conference",
+    "venue": "International Conference on Machine Learning",
+    "aliases": [
+      "ICML"
+    ],
+    "disciplines": [
+      "computer_science"
+    ],
+    "rank": "A",
+    "source": "中国计算机学会 · 人工智能目录",
+    "version": "官网快照 2026-12-02",
+    "url": "https://www.ccf.org.cn/Academic_Evaluation/AI/",
+    "eligible": true
+  },
+  {
+    "kind": "conference",
+    "venue": "IEEE/CVF Computer Vision and Pattern Recognition Conference",
+    "aliases": [
+      "CVPR",
+      "IEEE/CVF Conference on Computer Vision and Pattern Recognition"
+    ],
+    "disciplines": [
+      "computer_science"
+    ],
+    "rank": "A",
+    "source": "中国计算机学会 · 人工智能目录",
+    "version": "官网快照 2026-12-02",
+    "url": "https://www.ccf.org.cn/Academic_Evaluation/AI/",
+    "eligible": true
+  },
+  {
+    "kind": "journal",
+    "venue": "Field Crops Research",
+    "aliases": [],
+    "disciplines": [
+      "agriculture_earth"
+    ],
+    "rank": "Q1",
+    "source": "SCImago · Agronomy and Crop Science",
+    "version": "2025",
+    "url": "https://www.scimagojr.com/journalrank.php?category=1102&year=2025",
+    "eligible": true
+  },
+  {
+    "venue": "Computers and Electronics in Agriculture",
+    "kind": "journal",
+    "eligible": true,
+    "version": "2025",
+    "url": "https://www.scimagojr.com/journalrank.php?category=1102&year=2025",
+    "source": "SCImago · Agronomy and Crop Science",
+    "disciplines": [
+      "agriculture_earth"
+    ],
+    "rank": "Q1",
+    "aliases": []
+  },
+  {
+    "venue": "Agricultural and Forest Meteorology",
+    "kind": "journal",
+    "eligible": true,
+    "version": "2025",
+    "url": "https://www.scimagojr.com/journalrank.php?category=1102&year=2025",
+    "source": "SCImago · Agronomy and Crop Science",
+    "disciplines": [
+      "agriculture_earth"
+    ],
+    "rank": "Q1",
+    "aliases": []
+  }
+]

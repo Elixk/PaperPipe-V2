@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "profile": {
+    "name": "Cambridge Core",
+    "aliases": [
+      "cambridge-core",
+      "cambridge",
+      "cup",
+      "cambridge-university-press"
+    ],
+    "doi_prefixes": [
+      "10.1017"
+    ],
+    "base_domains": [
+      "www.cambridge.org",
+      "cambridge.org"
+    ],
+    "sample_dois": [
+      "10.1017/S0022112024001001"
+    ],
+    "article_url_template": "https://doi.org/{doi}",
+    "pdf_url_templates": [],
+    "pdf_source_path_templates": [],
+    "success_url_markers": [
+      "cambridge.org/core/journals/",
+      "cambridge.org/core/books/"
+    ],
+    "auth_url_markers": [
+      "/core/shibboleth",
+      "/core/login",
+      "/login",
+      "/saml/",
+      "/sso/",
+      "login.openathens.net"
+    ],
+    "sso_text_markers": [
+      "log in via your institution",
+      "institutional login",
+      "access through your institution",
+      "shibboleth",
+      "openathens"
+    ],
+    "pdf_url_markers": [
+      "/core/services/aop-cambridge-core/content/view/",
+      "/pdf/",
+      ".pdf"
+    ],
+    "pdf_link_text_markers": [
+      "pdf",
+      "download pdf"
+    ],
+    "supplementary_url_markers": [
+      "supplementary",
+      "suppl"
+    ],
+    "institution_input_selectors": [
+      "input#organisation-search",
+      "input[type='search']"
+    ],
+    "institution_result_selectors": [],
+    "platform": "cambridge-core",
+    "tier": "gxu_m2_new",
+    "category": "journal",
+    "carsi_entry_url": "https://www.cambridge.org/core/shibboleth",
+    "reader_trap_markers": [
+      "/core/reader/",
+      "view-html"
+    ],
+    "no_entitlement_markers": [
+      "get access",
+      "buy article",
+      "rent or buy",
+      "you do not have access to this content"
+    ]
+  }
+}

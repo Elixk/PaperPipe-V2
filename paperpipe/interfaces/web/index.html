@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PaperPipe · 科研工作台</title>
+  <link rel="stylesheet" href="/workbench-assets/workbench.css">
+  <script src="/workbench-assets/workbench.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">跳到内容</a>
+<aside class="rail" aria-label="工作台导航">
+  <div class="brand"><span data-icon="brand"></span>PaperPipe</div>
+  <nav>
+    <button type="button" data-view="library"><span data-icon="paper"></span>文献库</button>
+    <button type="button" data-view="discover"><span data-icon="compass"></span>发现</button>
+    <button type="button" data-view="attention"><span data-icon="check"></span>待处理 <span id="attention-count" class="badge" hidden></span></button>
+    <button type="button" data-view="subscriptions"><span data-icon="bell"></span>订阅</button>
+  </nav>
+  <button type="button" class="settings" data-view="settings"><span data-icon="settings"></span>设置</button>
+</aside>
+<div class="workspace" id="workspace">
+  <main id="main" tabindex="-1">
+    <div class="mobilebar"><span class="brand"><span data-icon="brand"></span>PaperPipe</span><button class="quiet" type="button" data-view="settings" aria-label="设置"><span data-icon="settings"></span></button></div>
+    <div id="error" class="notice" role="status" hidden></div>
+    <section id="view-library">
+      <header><h1>文献库</h1></header>
+      <form class="intake" id="paper-form">
+        <label class="sr-only" for="paper-input">论文 DOI、链接或标题</label><span data-icon="link"></span>
+        <input id="paper-input" name="text" placeholder="粘贴 DOI、论文链接或标题" required maxlength="1000">
+        <button class="primary" type="submit">获取全文</button>
+      </form>
+      <div class="subline"><button class="text-button" type="button" data-view="discover">只有研究方向？去发现论文</button></div>
+      <div id="fetch-jobs" class="job-summary" aria-label="最近的全文任务"></div>
+      <div class="section-head">
+        <h2>文献库条目</h2>
+        <form id="search-form" class="search">
+          <span data-icon="search"></span><label class="sr-only" for="library-query">搜索文献库</label>
+          <input type="search" id="library-query" placeholder="搜索文献库" maxlength="300">
+        </form>
+      </div>
+      <div id="papers" class="lines" aria-label="文献" aria-busy="true"></div>
+      <div class="pager"><button id="page-prev" type="button">上一页</button><span id="page-label">第 1 页</span><button id="page-next" type="button">下一页</button></div>
+    </section>
+
+    <section id="view-discover" hidden>
+      <header><h1>发现论文</h1></header>
+      <form class="intake" id="discover-form">
+        <label class="sr-only" for="discover-input">研究方向或问题</label><span data-icon="compass"></span>
+        <input id="discover-input" name="text" maxlength="1000" required placeholder="描述研究方向，例如：优先收集遥感估产的顶刊顶会论文">
+        <button class="primary" type="submit">查找论文</button>
+      </form>
+      <section id="discovery-results" class="flow"></section>
+      <details id="discovery-history" class="history">
+        <summary>最近的发现任务</summary><div id="discover-jobs" class="lines"></div>
+      </details>
+    </section>
+
+    <section id="view-attention" hidden>
+      <header><h1>待处理</h1></header>
+      <div id="task-groups" class="flow"></div>
+    </section>
+
+    <section id="view-subscriptions" hidden>
+      <header class="section-head"><div><h1>订阅</h1><p class="meta">定期查找与你的研究方向相关的论文。</p></div>
+        <button type="button" class="primary" id="new-topic">新建订阅</button>
+      </header>
+      <form id="topic-form" class="intake" hidden>
+        <label class="sr-only" for="topic-input">研究主题</label>
+        <input id="topic-input" required maxlength="120" placeholder="输入你想追踪的研究主题">
+        <button type="submit" class="primary">开始订阅</button>
+        <button type="button" id="cancel-topic">取消</button>
+      </form>
+      <div id="topic-jobs" class="job-summary" aria-label="订阅创建进度"></div>
+      <div id="topics" class="lines" aria-label="主题订阅"></div>
+    </section>
+
+    <section id="view-settings" hidden>
+      <header><h1>设置</h1></header>
+      <div class="section-head">
+        <div><h2>界面外观</h2><p class="meta">默认使用系统设置。</p></div>
+        <div><label class="sr-only" for="theme">界面外观</label><select id="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></div>
+      </div>
+      <details id="diagnostics">
+        <summary>诊断 · 出版商和机构通道</summary>
+        <div class="flow">
+          <div id="view-ops"><div id="diagnostics-body" class="flow"></div></div>
+          <section id="view-matrix"></section>
+        </div>
+      </details>
+    </section>
+  </main>
+  <aside id="detail" aria-labelledby="detail-heading" hidden>
+    <div class="detail-head"><button id="close-detail" type="button" class="quiet" aria-label="关闭详情"><span data-icon="close"></span><span class="back-label">返回列表</span></button></div>
+    <div id="detail-body"></div>
+  </aside>
+</div>
+<div id="feedback" class="sr-only" role="status" aria-live="polite"></div>
+</body>
+</html>

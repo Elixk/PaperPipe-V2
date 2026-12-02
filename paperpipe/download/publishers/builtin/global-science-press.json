@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "profile": {
+    "name": "Global Science Press",
+    "aliases": [
+      "global-science-press",
+      "gsp",
+      "global-sci"
+    ],
+    "doi_prefixes": [
+      "10.4208"
+    ],
+    "base_domains": [
+      "global-sci.com",
+      "www.global-sci.com",
+      "global-sci.org"
+    ],
+    "sample_dois": [
+      "10.4208/cicp.OA-2023-0001"
+    ],
+    "article_url_template": "https://global-sci.com/intro/article_detail/doi/{doi}",
+    "pdf_url_templates": [],
+    "pdf_source_path_templates": [],
+    "success_url_markers": [
+      "global-sci.com/intro/article_detail/",
+      "global-sci.org/"
+    ],
+    "auth_url_markers": [
+      "/login",
+      "/saml/",
+      "/sso/",
+      "/carsi"
+    ],
+    "sso_text_markers": [
+      "institutional login",
+      "carsi",
+      "sign in"
+    ],
+    "pdf_url_markers": [
+      "getpdf",
+      "/download/",
+      "/pdf/",
+      ".pdf"
+    ],
+    "pdf_link_text_markers": [
+      "download pdf",
+      "full text pdf",
+      "pdf"
+    ],
+    "supplementary_url_markers": [
+      "supplementary",
+      "suppl"
+    ],
+    "institution_input_selectors": [
+      "input[type='search']",
+      "input[name='institution']"
+    ],
+    "institution_result_selectors": [],
+    "platform": "gsp",
+    "tier": "gxu_m2_new",
+    "category": "journal",
+    "carsi_entry_url": "https://www.global-sci.com/carsi",
+    "reader_trap_markers": [],
+    "no_entitlement_markers": [
+      "no institutional access",
+      "purchase pdf",
+      "subscription required",
+      "you need to subscribe",
+      "buy this article"
+    ]
+  }
+}

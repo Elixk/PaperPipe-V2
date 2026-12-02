@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "rules": [
+    {
+      "rule_id": "sugar-industry-abstracts",
+      "name": "Sugar Industry Abstracts",
+      "aliases": [
+        "sugar industry abstracts",
+        "sugar-industry-abstracts",
+        "cabi sugar industry abstracts"
+      ],
+      "issns": [
+        "0957-5022"
+      ],
+      "doi_prefixes": [
+        "10.1079"
+      ],
+      "url_patterns": [
+        "cabdirect.org",
+        "cabidigitallibrary.org",
+        "sugar-industry-abstracts"
+      ],
+      "publisher_key": "sugar-industry-abstracts",
+      "preferred_channel": "carsi",
+      "article_url_template": "https://www.cabidigitallibrary.org/doi/{doi}",
+      "pdf_url_templates": [
+        "https://www.cabidigitallibrary.org/doi/pdf/{doi}"
+      ],
+      "carsi_entry_url": "https://www.cabidigitallibrary.org/action/ssostart",
+      "no_entitlement_markers": [
+        "you do not have access to this content",
+        "subscribe to sugar industry abstracts",
+        "purchase pdf",
+        "get access"
+      ],
+      "note": "广西大学农学/甘蔗特色特种单刊：Sugar Industry Abstracts (CABI/CAB Digital Library)"
+    },
+    {
+      "rule_id": "sugar-industry-bartens",
+      "name": "Sugar Industry",
+      "aliases": [
+        "sugar industry",
+        "zuckerindustrie",
+        "sugar industry / zuckerindustrie"
+      ],
+      "issns": [
+        "0344-8657",
+        "2941-749X"
+      ],
+      "doi_prefixes": [
+        "10.36961"
+      ],
+      "url_patterns": [
+        "sugarindustry.info",
+        "bartens.com"
+      ],
+      "publisher_key": "sugar-industry",
+      "preferred_channel": "oa",
+      "article_url_template": "https://doi.org/{doi}",
+      "pdf_url_templates": [],
+      "carsi_entry_url": "",
+      "no_entitlement_markers": [
+        "subscribe",
+        "buy this article",
+        "purchase pdf"
+      ],
+      "note": "Verlag Dr. Albert Bartens KG 制糖期刊 Sugar Industry / Zuckerindustrie"
+    },
+    {
+      "rule_id": "sugar-tech",
+      "name": "Sugar Tech",
+      "aliases": [
+        "sugar tech",
+        "sugar-tech"
+      ],
+      "issns": [
+        "0972-1525",
+        "0974-0740"
+      ],
+      "doi_prefixes": [
+        "10.1007/s12355"
+      ],
+      "url_patterns": [
+        "link.springer.com/journal/12355",
+        "link.springer.com/article/10.1007/s12355"
+      ],
+      "publisher_key": "springer",
+      "preferred_channel": "carsi",
+      "article_url_template": "https://link.springer.com/article/{doi}",
+      "pdf_url_templates": [
+        "https://link.springer.com/content/pdf/{doi}.pdf"
+      ],
+      "carsi_entry_url": "https://wayf.springernature.com/?redirect_uri=https://link.springer.com/journal/12355",
+      "no_entitlement_markers": [
+        "buy article pdf",
+        "access via your institution"
+      ],
+      "note": "Springer 甘蔗与糖业核心期刊 Sugar Tech (ISSN 0972-1525 / 0974-0740)"
+    },
+    {
+      "rule_id": "annals-of-rheumatic-diseases-elsevier",
+      "name": "Annals of the Rheumatic Diseases",
+      "aliases": [
+        "annals of the rheumatic diseases",
+        "ard"
+      ],
+      "issns": [
+        "0003-4967",
+        "1468-2060"
+      ],
+      "doi_prefixes": [
+        "10.1136/ard-"
+      ],
+      "url_patterns": [
+        "sciencedirect.com/journal/annals-of-the-rheumatic-diseases"
+      ],
+      "publisher_key": "elsevier",
+      "preferred_channel": "carsi",
+      "article_url_template": "https://doi.org/{doi}",
+      "pdf_url_templates": [],
+      "carsi_entry_url": "https://www.sciencedirect.com/user/institution/login",
+      "no_entitlement_markers": [
+        "purchase pdf",
+        "does not subscribe to this content"
+      ],
+      "note": "Migrated from BMJ 10.1136/ard- to Elsevier ScienceDirect"
+    },
+    {
+      "rule_id": "ash-blood-elsevier",
+      "name": "Blood",
+      "aliases": [
+        "blood",
+        "blood advances"
+      ],
+      "issns": [
+        "0006-4971",
+        "1528-0020",
+        "2473-9529",
+        "2473-9537"
+      ],
+      "doi_prefixes": [
+        "10.1182/blood.",
+        "10.1182/bloodadvances."
+      ],
+      "url_patterns": [
+        "ashpublications.org/blood",
+        "sciencedirect.com/journal/blood"
+      ],
+      "publisher_key": "elsevier",
+      "preferred_channel": "carsi",
+      "article_url_template": "https://doi.org/{doi}",
+      "pdf_url_templates": [],
+      "carsi_entry_url": "https://www.sciencedirect.com/user/institution/login",
+      "no_entitlement_markers": [
+        "you do not currently have access",
+        "purchase pdf"
+      ],
+      "note": "ASH Blood family hosted on Silverchair / ScienceDirect"
+    }
+  ]
+}

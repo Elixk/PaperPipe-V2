@@ -1,0 +1,219 @@
+"""Typer CLI entrypoint for PaperPipe-V2 (V1 compatible + V2 universal commands)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import typer
+import uvicorn
+
+from .. import __version__
+from ..core.config import load_config
+from ..core.models import TopicCreate
+from ..ops.daemon import PaperPipeDaemon
+from ..pipeline import PaperPipeService
+from ..sinks.local_export import LocalExportSink
+from .api import create_app
+from .mcp_server import create_mcp_server, run_mcp_server
+
+app = typer.Typer(
+    name="paperpipe",
+    help="PaperPipe-V2 — Pure-Python universal academic paper discovery, downloading, and RAG archival.",
+    no_args_is_help=True,
+)
+topic_app = typer.Typer(help="Manage automated research topics.")
+app.add_typer(topic_app, name="topic")
+
+
+def _svc(home: str | None = None) -> PaperPipeService:
+    return PaperPipeService(load_config(home))
+
+
+@app.command("version")
+def cmd_version() -> None:
+    """Print PaperPipe-V2 version."""
+    typer.echo(__version__)
+
+
+@app.command("doctor")
+def cmd_doctor(
+    home: str | None = typer.Option(None, "--home", help="Override PAPERPIPE_HOME"),
+) -> None:
+    """Inspect pure-Python engines, CARSI window, dual-profile isolation, proxy, and catalog stats."""
+    report = _svc(home).doctor()
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+@app.command("publishers")
+def cmd_publishers(
+    home: str | None = typer.Option(None, "--home"),
+    category: str = typer.Option("all", "--category", help="all | international_builtin | international_gxu_new | domestic_cn"),
+) -> None:
+    """List built-in 50+ international & Chinese publisher/CARSI matrix."""
+    items = _svc(home).publisher_matrix()
+    if category != "all":
+        items = [i for i in items if i.get("category") == category]
+    typer.echo(json.dumps({"count": len(items), "publishers": items}, ensure_ascii=False, indent=2))
+
+
+@topic_app.command("add")
+def cmd_topic_add(
+    slug: str = typer.Option(..., "--slug"),
+    name: str = typer.Option(..., "--name"),
+    queries: str = typer.Option("", "--queries", help="Semicolon-separated queries"),
+    rss: str = typer.Option("", "--rss", help="Semicolon-separated RSS URLs"),
+    rss_filter: str = typer.Option("", "--rss-filter", help="Boolean RSS filter expression"),
+    sources: str = typer.Option("arxiv,openalex,crossref", "--sources"),
+    description: str = typer.Option("", "--description"),
+    max_per_query: int = typer.Option(10, "--max-per-query"),
+    min_score: float = typer.Option(6.0, "--min-score"),
+    year_from: int | None = typer.Option(None, "--year-from"),
+    min_if: float | None = typer.Option(None, "--min-if"),
+    home: str | None = typer.Option(None, "--home"),
+) -> None:
+    """Create or update a research topic."""
+    svc = _svc(home)
+    topic = svc.db.upsert_topic(
+        TopicCreate(
+            slug=slug,
+            name=name,
+            description=description,
+            queries=[q.strip() for q in queries.split(";") if q.strip()],
+            rss_urls=[u.strip() for u in rss.split(";") if u.strip()],
+            rss_boolean_filter=rss_filter,
+            sources=[s.strip() for s in sources.split(",") if s.strip()],
+            max_per_query=max_per_query,
+            min_score=min_score,
+            year_from=year_from,
+            min_if=min_if,
+        )
+    )
+    typer.echo(json.dumps(topic.model_dump(), ensure_ascii=False, indent=2))
+
+
+@topic_app.command("list")
+def cmd_topic_list(home: str | None = typer.Option(None, "--home")) -> None:
+    topics = [t.model_dump() for t in _svc(home).db.list_topics()]
+    typer.echo(json.dumps({"count": len(topics), "topics": topics}, ensure_ascii=False, indent=2))
+
+
+@topic_app.command("delete")
+def cmd_topic_delete(slug: str, home: str | None = typer.Option(None, "--home")) -> None:
+    ok = _svc(home).db.delete_topic(slug)
+    typer.echo(json.dumps({"ok": ok, "deleted": slug}, ensure_ascii=False))
+
+
+@app.command("run")
+def cmd_run(
+    topic_slug: str,
+    limit: int = typer.Option(5, "--limit"),
+    skip_screening: bool = typer.Option(False, "--skip-screening"),
+    export_dir: str = typer.Option("", "--export-dir"),
+    home: str | None = typer.Option(None, "--home"),
+) -> None:
+    """Run discovery -> screening -> download -> archival for a topic."""
+    svc = _svc(home)
+    sinks = [LocalExportSink(Path(export_dir))] if export_dir else None
+    run = svc.run_topic(topic_slug, limit=limit, skip_screening=skip_screening, sinks=sinks)
+    typer.echo(json.dumps(run.model_dump(), ensure_ascii=False, indent=2))
+
+
+@app.command("fetch")
+def cmd_fetch(
+    identifier: str,
+    topic_slug: str = typer.Option("ad-hoc", "--topic"),
+    title: str = typer.Option("", "--title"),
+    oa_url: str = typer.Option("", "--oa-url"),
+    force: bool = typer.Option(False, "--force"),
+    home: str | None = typer.Option(None, "--home"),
+) -> None:
+    """Fetch a single paper by DOI, arXiv ID, or URL."""
+    rec = _svc(home).fetch_single(
+        identifier, topic_slug=topic_slug, title=title, oa_url=oa_url, force=force
+    )
+    typer.echo(json.dumps(rec.model_dump(), ensure_ascii=False, indent=2))
+
+
+@app.command("import-v1")
+def cmd_import_v1(
+    library_dir: str = typer.Argument(..., help="Path to a PaperPipe-V1 data/library directory"),
+    home: str | None = typer.Option(None, "--home"),
+) -> None:
+    """Index a historical PaperPipe-V1 4-file library without re-downloading."""
+    summary = _svc(home).import_v1_library(library_dir)
+    typer.echo(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
+@app.command("snowball")
+def cmd_snowball(
+    seed_doi: str,
+    depth: int = typer.Option(1, "--depth"),
+    direction: str = typer.Option("both", "--direction"),
+    max_per_node: int = typer.Option(20, "--max-per-node"),
+    topic_slug: str = typer.Option("snowball", "--topic"),
+    home: str | None = typer.Option(None, "--home"),
+) -> None:
+    """Run forward/backward citation snowballing from a seed DOI."""
+    res = _svc(home).run_snowball(
+        seed_doi, depth=depth, direction=direction, max_per_node=max_per_node, topic_slug=topic_slug
+    )
+    typer.echo(json.dumps(res.model_dump(), ensure_ascii=False, indent=2))
+
+
+@app.command("export")
+def cmd_export(
+    fmt: str = typer.Option("bibtex", "--format", help="bibtex | ris | csl-json | zotero"),
+    topic_slug: str = typer.Option("", "--topic"),
+    home: str | None = typer.Option(None, "--home"),
+) -> None:
+    """Export archived papers in standard citation formats."""
+    svc = _svc(home)
+    papers = svc.db.list_papers(topic_slug=topic_slug or None, status="archived", limit=500)
+    typer.echo(svc.export_papers(papers, fmt=fmt))
+
+
+@app.command("serve")
+def cmd_serve(
+    host: str = typer.Option("127.0.0.1", "--host"),
+    port: int = typer.Option(8765, "--port"),
+    home: str | None = typer.Option(None, "--home"),
+) -> None:
+    """Start the FastAPI REST service and upgraded Web console."""
+    cfg = load_config(home)
+    cfg.api_host = host
+    cfg.api_port = port
+    uvicorn.run(create_app(cfg), host=host, port=port, log_level="info")
+
+
+@app.command("mcp")
+def cmd_mcp(
+    check: bool = typer.Option(False, "--check", help="Print registered MCP tools and exit"),
+    transport: str = typer.Option("stdio", "--transport"),
+    home: str | None = typer.Option(None, "--home"),
+) -> None:
+    """Run or inspect the PaperPipe-V2 MCP server."""
+    cfg = load_config(home)
+    if check:
+        _server, tools = create_mcp_server(cfg)
+        typer.echo(json.dumps({"ok": True, "tool_count": len(tools), "tools": tools}, ensure_ascii=False, indent=2))
+        return
+    run_mcp_server(cfg, transport=transport)
+
+
+@app.command("daemon")
+def cmd_daemon(
+    once: bool = typer.Option(True, "--once/--loop"),
+    home: str | None = typer.Option(None, "--home"),
+) -> None:
+    """Run CARSI-window-aware scheduled paper collection daemon."""
+    from time import sleep
+
+    svc = _svc(home)
+    daemon = PaperPipeDaemon(svc.db, svc.cfg, service=svc)
+    while True:
+        report = daemon.tick()
+        typer.echo(json.dumps(report.model_dump(), ensure_ascii=False, indent=2))
+        if once:
+            break
+        sleep(daemon.poll_interval_sec)

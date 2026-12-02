@@ -1,0 +1,111 @@
+"""Domestic Chinese academic database downloaders, editorial templates, and unified router."""
+
+from .airiti import AiritiAdapter, parse_airiti_detail_page
+from .base import (
+    CHROME_UA,
+    MIN_CN_PDF_BYTES,
+    BaseCNAdapter,
+    CNDownloadResult,
+    caj_conversion_hints,
+    create_legacy_tls_context,
+    decode_cn_bytes,
+    decode_cn_response,
+    detect_binary_format,
+    extract_citation_meta,
+    is_caj_bytes,
+    is_valid_pdf_bytes,
+    is_valid_pdf_file,
+    looks_like_carsi_wayf,
+    looks_like_login_page,
+    looks_like_no_entitlement,
+    normalize_cn_text,
+    normalize_cn_title,
+    rewrite_webvpn_url,
+    title_match_key,
+    title_similarity,
+    to_halfwidth,
+    traditional_to_simplified,
+    unrewrite_webvpn_url,
+    validate_pdf_bytes,
+)
+from .cei import CEIAdapter, parse_cei_report_page
+from .chaoxing import ChaoxingAdapter, parse_chaoxing_detail_page
+from .cnki import CNKIAdapter, parse_cnki_detail_page
+from .cnki_data import CNKIDataAdapter, load_gxu_carsi_cn_catalog, parse_cnki_data_detail_page
+from .editorial_templates import (
+    ChineseEditorialExtractor,
+    ChndoiResolution,
+    EditorialExtractionResult,
+    parse_chndoi_handler,
+)
+from .patyee import PatyeeAdapter, parse_patyee_detail_page
+from .pishu import PishuAdapter, parse_pishu_detail_page, parse_pishu_toc
+from .rdfybk import RDFYBKAdapter, parse_rdfybk_detail_page
+from .router_cn import DEFAULT_CN_ROUTE_ORDER, DomesticCNRouter
+from .vip import VIPAdapter, parse_vip_detail_page
+from .wanfang import (
+    WanfangAdapter,
+    build_wanfang_detail_frame,
+    extract_wanfang_resource,
+    parse_wanfang_detail_html,
+    parse_wanfang_detail_proto,
+)
+
+__all__ = [
+    "CHROME_UA",
+    "DEFAULT_CN_ROUTE_ORDER",
+    "MIN_CN_PDF_BYTES",
+    "AiritiAdapter",
+    "BaseCNAdapter",
+    "CEIAdapter",
+    "CNDownloadResult",
+    "CNKIAdapter",
+    "CNKIDataAdapter",
+    "ChaoxingAdapter",
+    "ChineseEditorialExtractor",
+    "ChndoiResolution",
+    "DomesticCNRouter",
+    "EditorialExtractionResult",
+    "PatyeeAdapter",
+    "PishuAdapter",
+    "RDFYBKAdapter",
+    "VIPAdapter",
+    "WanfangAdapter",
+    "build_wanfang_detail_frame",
+    "caj_conversion_hints",
+    "create_legacy_tls_context",
+    "decode_cn_bytes",
+    "decode_cn_response",
+    "detect_binary_format",
+    "extract_citation_meta",
+    "extract_wanfang_resource",
+    "is_caj_bytes",
+    "is_valid_pdf_bytes",
+    "is_valid_pdf_file",
+    "load_gxu_carsi_cn_catalog",
+    "looks_like_carsi_wayf",
+    "looks_like_login_page",
+    "looks_like_no_entitlement",
+    "normalize_cn_text",
+    "normalize_cn_title",
+    "parse_airiti_detail_page",
+    "parse_cei_report_page",
+    "parse_chaoxing_detail_page",
+    "parse_chndoi_handler",
+    "parse_cnki_data_detail_page",
+    "parse_cnki_detail_page",
+    "parse_patyee_detail_page",
+    "parse_pishu_detail_page",
+    "parse_pishu_toc",
+    "parse_rdfybk_detail_page",
+    "parse_vip_detail_page",
+    "parse_wanfang_detail_html",
+    "parse_wanfang_detail_proto",
+    "rewrite_webvpn_url",
+    "title_match_key",
+    "title_similarity",
+    "to_halfwidth",
+    "traditional_to_simplified",
+    "unrewrite_webvpn_url",
+    "validate_pdf_bytes",
+]

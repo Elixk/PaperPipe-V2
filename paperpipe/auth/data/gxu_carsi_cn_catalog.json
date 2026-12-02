@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "institution": "广西大学",
+  "idp_entity_id": "https://idp.gxu.edu.cn/idp/shibboleth",
+  "source_note": "Official Guangxi University Library Chinese CARSI database list",
+  "databases": [
+    {
+      "catalog_no": 4,
+      "id": "cnki",
+      "name": "CNKI中国知网",
+      "access_modes": ["public", "carsi"],
+      "category": "academic_literature",
+      "adapter_id": "cnki",
+      "domains": ["www.cnki.net", "kns.cnki.net", "fsso.cnki.net"],
+      "carsi_entry_url": "https://fsso.cnki.net/"
+    },
+    {
+      "catalog_no": 6,
+      "id": "chaoxing_faxian",
+      "name": "超星发现系统",
+      "access_modes": ["public", "carsi"],
+      "category": "academic_literature",
+      "adapter_id": "chaoxing",
+      "domains": ["www.zhizhen.com", "fsso.zhizhen.com", "ss.zhizhen.com"],
+      "carsi_entry_url": "https://fsso.zhizhen.com/"
+    },
+    {
+      "catalog_no": 9,
+      "id": "cnki_data",
+      "name": "CNKI中国经济社会大数据研究平台",
+      "access_modes": ["public", "carsi"],
+      "category": "academic_data",
+      "adapter_id": "cnki_data",
+      "domains": ["data.cnki.net"],
+      "carsi_entry_url": "https://fsso.cnki.net/"
+    },
+    {
+      "catalog_no": 36,
+      "id": "pishu",
+      "name": "皮书数据库",
+      "access_modes": ["public", "local", "carsi"],
+      "category": "academic_report",
+      "adapter_id": "pishu",
+      "domains": ["www.pishu.com.cn", "pishu.com.cn"],
+      "carsi_entry_url": "https://www.pishu.com.cn/skwx_ps/ssologin?siteId=14"
+    },
+    {
+      "catalog_no": 37,
+      "id": "qidian_teacher",
+      "name": "起点教师资格网",
+      "access_modes": ["public", "carsi"],
+      "category": "non_literature_portal",
+      "adapter_id": "",
+      "domains": ["jszg.yjsexam.com"],
+      "carsi_entry_url": "https://ds.carsi.edu.cn/ds/index.html"
+    },
+    {
+      "catalog_no": 38,
+      "id": "qidian_kaoyan",
+      "name": "起点考研网",
+      "access_modes": ["public", "carsi"],
+      "category": "non_literature_portal",
+      "adapter_id": "",
+      "domains": ["www.yjsexam.com"],
+      "carsi_entry_url": "https://ds.carsi.edu.cn/ds/index.html"
+    },
+    {
+      "catalog_no": 39,
+      "id": "rdfybk",
+      "name": "人大复印报刊资料全文数据库",
+      "access_modes": ["public", "local", "carsi"],
+      "category": "academic_literature",
+      "adapter_id": "rdfybk",
+      "domains": ["www.rdfybk.com", "rdfybk.com"],
+      "carsi_entry_url": "https://www.rdfybk.com/CarsiOAuth/CarsiLogin"
+    },
+    {
+      "catalog_no": 45,
+      "id": "wanfang",
+      "name": "万方数据资源系统（期刊、专利）",
+      "access_modes": ["public", "carsi"],
+      "category": "academic_literature",
+      "adapter_id": "wanfang",
+      "domains": ["www.wanfangdata.com.cn", "d.wanfangdata.com.cn", "fsso.wanfangdata.com.cn"],
+      "carsi_entry_url": "https://fsso.wanfangdata.com.cn/"
+    },
+    {
+      "catalog_no": 52,
+      "id": "xdf_multimedia",
+      "name": "新东方多媒体学习库",
+      "access_modes": ["public", "carsi"],
+      "category": "non_literature_portal",
+      "adapter_id": "",
+      "domains": ["library.koolearn.com"],
+      "carsi_entry_url": "https://ds.carsi.edu.cn/ds/index.html"
+    },
+    {
+      "catalog_no": 55,
+      "id": "sizheng_course",
+      "name": "新时代高校课程思政数据库",
+      "access_modes": ["public", "carsi"],
+      "category": "non_literature_portal",
+      "adapter_id": "",
+      "domains": ["kcsz.hnqndaxue.com"],
+      "carsi_entry_url": "https://ds.carsi.edu.cn/ds/index.html"
+    },
+    {
+      "catalog_no": 57,
+      "id": "yinfu_exam",
+      "name": "银符在线模拟考试平台",
+      "access_modes": ["public", "local", "carsi"],
+      "category": "non_literature_portal",
+      "adapter_id": "",
+      "domains": ["www.yfzxmn.cn"],
+      "carsi_entry_url": "https://ds.carsi.edu.cn/ds/index.html"
+    },
+    {
+      "catalog_no": 59,
+      "id": "patyee",
+      "name": "壹专利检索分析数据库",
+      "access_modes": ["public", "carsi"],
+      "category": "academic_patent",
+      "adapter_id": "patyee",
+      "domains": ["www.patyee.com", "patyee.com"],
+      "carsi_entry_url": "https://www.patyee.com/home"
+    },
+    {
+      "catalog_no": 76,
+      "id": "cei_industry",
+      "name": "中经网产业数据库",
+      "access_modes": ["public", "local", "carsi"],
+      "category": "academic_report",
+      "adapter_id": "cei",
+      "domains": ["cyk.cei.cn", "www.cei.cn", "cei.cn"],
+      "carsi_entry_url": "https://www.cei.cn/"
+    },
+    {
+      "catalog_no": 77,
+      "id": "cei_stats",
+      "name": "中经网统计数据库",
+      "access_modes": ["public", "local", "carsi"],
+      "category": "academic_data",
+      "adapter_id": "cei",
+      "domains": ["db.cei.cn", "www.cei.cn", "cei.cn"],
+      "carsi_entry_url": "https://www.cei.cn/"
+    },
+    {
+      "catalog_no": 79,
+      "id": "cei_special",
+      "name": "中经专网",
+      "access_modes": ["public", "carsi"],
+      "category": "academic_report",
+      "adapter_id": "cei",
+      "domains": ["www.cei.cn", "cei.cn"],
+      "carsi_entry_url": "https://www.cei.cn/"
+    }
+  ]
+}

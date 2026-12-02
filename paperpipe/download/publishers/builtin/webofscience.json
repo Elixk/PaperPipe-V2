@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "profile": {
+    "name": "Web of Science",
+    "aliases": [
+      "webofscience",
+      "wos",
+      "web-of-science",
+      "clarivate-wos"
+    ],
+    "doi_prefixes": [],
+    "base_domains": [
+      "www.webofscience.com",
+      "webofscience.com",
+      "jcr.clarivate.com"
+    ],
+    "sample_dois": [],
+    "article_url_template": "https://www.webofscience.com/wos/woscc/full-record/{doi_suffix}",
+    "pdf_url_templates": [],
+    "pdf_source_path_templates": [],
+    "success_url_markers": [
+      "webofscience.com/wos/",
+      "jcr.clarivate.com/"
+    ],
+    "auth_url_markers": [
+      "access.clarivate.com",
+      "/login",
+      "/saml/",
+      "/sso/",
+      "login.openathens.net",
+      "wayf"
+    ],
+    "sso_text_markers": [
+      "institutional sign in",
+      "china cernet federation",
+      "carsi",
+      "shibboleth"
+    ],
+    "pdf_url_markers": [
+      "full_record",
+      ".pdf"
+    ],
+    "pdf_link_text_markers": [
+      "full text at publisher",
+      "free full text"
+    ],
+    "supplementary_url_markers": [],
+    "institution_input_selectors": [
+      "input[name='institution']",
+      "input[type='search']"
+    ],
+    "institution_result_selectors": [],
+    "platform": "clarivate",
+    "tier": "gxu_m2_new",
+    "category": "index",
+    "carsi_entry_url": "https://www.webofscience.com/wos/woscc/basic-search",
+    "reader_trap_markers": [],
+    "no_entitlement_markers": [
+      "not subscribed to this collection",
+      "subscription required",
+      "no access to this database"
+    ]
+  }
+}

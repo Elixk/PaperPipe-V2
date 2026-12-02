@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "profile": {
+    "name": "ProQuest PQDT",
+    "aliases": [
+      "proquest-pqdt",
+      "proquest",
+      "pqdt",
+      "pqdtglobal",
+      "proquest-dissertations"
+    ],
+    "doi_prefixes": [],
+    "base_domains": [
+      "www.proquest.com",
+      "search.proquest.com",
+      "media.proquest.com",
+      "pqdt.calis.edu.cn"
+    ],
+    "sample_dois": [],
+    "article_url_template": "https://www.proquest.com/docview/{doi_suffix}",
+    "pdf_url_templates": [],
+    "pdf_source_path_templates": [],
+    "success_url_markers": [
+      "proquest.com/docview/",
+      "proquest.com/dissertations-theses/",
+      "media.proquest.com/"
+    ],
+    "auth_url_markers": [
+      "/shibboleth",
+      "/saml/",
+      "/sso/",
+      "/login",
+      "login.openathens.net",
+      "wayf"
+    ],
+    "sso_text_markers": [
+      "institutional login",
+      "log in through your library",
+      "access through your institution",
+      "shibboleth",
+      "carsi"
+    ],
+    "pdf_url_markers": [
+      "fulltextpdf",
+      "media.proquest.com",
+      "openview/",
+      "/pdf/",
+      ".pdf"
+    ],
+    "pdf_link_text_markers": [
+      "full text - pdf",
+      "download pdf",
+      "pdf"
+    ],
+    "supplementary_url_markers": [
+      "supplement",
+      "supplementary"
+    ],
+    "institution_input_selectors": [
+      "input#institutionSearch",
+      "input[type='search']"
+    ],
+    "institution_result_selectors": [],
+    "platform": "proquest",
+    "tier": "gxu_m2_new",
+    "category": "dissertation",
+    "carsi_entry_url": "https://www.proquest.com/shibboleth",
+    "reader_trap_markers": [
+      "/fulltext/",
+      "/preview/"
+    ],
+    "no_entitlement_markers": [
+      "full text is not available",
+      "order a copy",
+      "purchase this dissertation",
+      "not part of your subscription",
+      "abstract only"
+    ]
+  }
+}

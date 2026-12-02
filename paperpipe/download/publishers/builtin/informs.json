@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "profile": {
+    "name": "INFORMS",
+    "aliases": [
+      "informs",
+      "informs-pubsonline",
+      "pubsonline"
+    ],
+    "doi_prefixes": [
+      "10.1287"
+    ],
+    "base_domains": [
+      "pubsonline.informs.org",
+      "informs.org"
+    ],
+    "sample_dois": [
+      "10.1287/mnsc.2023.0001"
+    ],
+    "article_url_template": "https://pubsonline.informs.org/doi/{doi}",
+    "pdf_url_templates": [
+      "https://pubsonline.informs.org/doi/pdf/{doi}"
+    ],
+    "pdf_source_path_templates": [
+      {
+        "domain": "pubsonline.informs.org",
+        "path_prefix": "/doi/",
+        "path_template": "/doi/pdf/{doi}"
+      }
+    ],
+    "success_url_markers": [
+      "pubsonline.informs.org/doi/"
+    ],
+    "auth_url_markers": [
+      "/action/ssostart",
+      "/action/showlogin",
+      "/login",
+      "/saml/",
+      "/sso/",
+      "login.openathens.net"
+    ],
+    "sso_text_markers": [
+      "institutional login",
+      "access through your institution",
+      "shibboleth"
+    ],
+    "pdf_url_markers": [
+      "/doi/pdf/",
+      "/doi/pdfdirect/",
+      ".pdf"
+    ],
+    "pdf_link_text_markers": [
+      "pdf",
+      "download pdf"
+    ],
+    "supplementary_url_markers": [
+      "suppl_file",
+      "supplementary",
+      "/doi/suppl/"
+    ],
+    "institution_input_selectors": [
+      "input[type='search']",
+      "input[name='institution']"
+    ],
+    "institution_result_selectors": [],
+    "platform": "atypon",
+    "tier": "gxu_m2_new",
+    "category": "journal",
+    "carsi_entry_url": "https://pubsonline.informs.org/action/ssostart",
+    "reader_trap_markers": [
+      "/doi/epdf/",
+      "/doi/epub/"
+    ],
+    "no_entitlement_markers": [
+      "purchase pdf",
+      "get access",
+      "buy this article",
+      "subscribe"
+    ]
+  }
+}

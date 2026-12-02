@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "profile": {
+    "name": "JSTOR",
+    "aliases": [
+      "jstor",
+      "ithaka-jstor"
+    ],
+    "doi_prefixes": [
+      "10.2307"
+    ],
+    "base_domains": [
+      "www.jstor.org",
+      "jstor.org"
+    ],
+    "sample_dois": [
+      "10.2307/4134567"
+    ],
+    "article_url_template": "https://www.jstor.org/stable/{doi_suffix}",
+    "pdf_url_templates": [
+      "https://www.jstor.org/stable/pdf/{doi_suffix}.pdf"
+    ],
+    "pdf_source_path_templates": [
+      {
+        "domain": "jstor.org",
+        "path_prefix": "/stable/",
+        "path_template": "/stable/pdf/{source_path_after_prefix}.pdf"
+      }
+    ],
+    "success_url_markers": [
+      "jstor.org/stable/"
+    ],
+    "auth_url_markers": [
+      "/institution-login",
+      "/login",
+      "/saml/",
+      "/sso/",
+      "login.openathens.net",
+      "wayf"
+    ],
+    "sso_text_markers": [
+      "log in through your library",
+      "access through your institution",
+      "institutional login",
+      "shibboleth"
+    ],
+    "pdf_url_markers": [
+      "/stable/pdf/",
+      "/pdf/",
+      ".pdf"
+    ],
+    "pdf_link_text_markers": [
+      "download pdf",
+      "pdf"
+    ],
+    "supplementary_url_markers": [
+      "supplementary"
+    ],
+    "institution_input_selectors": [
+      "input[type='search']",
+      "input[placeholder*='institution' i]"
+    ],
+    "institution_result_selectors": [],
+    "platform": "jstor",
+    "tier": "gxu_m2_new",
+    "category": "aggregator",
+    "carsi_entry_url": "https://www.jstor.org/action/showLogin",
+    "reader_trap_markers": [
+      "/stable/reader/"
+    ],
+    "no_entitlement_markers": [
+      "access this content through your institution",
+      "buy now",
+      "read online for free with a jstor account",
+      "you do not have access"
+    ]
+  }
+}

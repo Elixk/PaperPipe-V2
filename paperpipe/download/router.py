@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urljoin
 
 import httpx
 
-from ..auth.browser_pool import ExclusiveAuthChannelLock, IsolatedBrowserPool
+from ..auth.browser_pool import (
+    ExclusiveAuthChannelLock,
+    IsolatedBrowserPool,
+    is_patchright_available,
+)
 from ..auth.carsi_broker import CarsiBroker
 from ..auth.ezproxy import EZProxyClient
 from ..auth.webvpn import WebVPNClient
@@ -30,6 +35,7 @@ from .oa.dedup import pick_best_pdf
 from .oa.pdf_guard import MIN_VALID_PDF_BYTES, is_valid_pdf_file, write_validated_pdf
 from .oa.racing import OARacingEngine
 from .publishers.adapters_gxu import analyze_with_adapter
+from .publishers.browser_capture import BrowserPdfCapturer
 from .publishers.extractor import PublisherPageAnalyzer
 from .publishers.registry import PublisherRegistry, default_registry
 
@@ -46,6 +52,8 @@ class DownloadRouter:
         *,
         client: httpx.Client | None = None,
         publisher_registry: PublisherRegistry | None = None,
+        enable_browser_fallback: bool | None = None,
+        browser_capturer: BrowserPdfCapturer | None = None,
     ) -> None:
         self.cfg = cfg
         self.db = db
@@ -64,6 +72,22 @@ class DownloadRouter:
         self.webvpn_client = WebVPNClient(cfg, db=db, lock=self.lock, pool=self.browser_pool)
         self.ezproxy_client = EZProxyClient(cfg.institution.ezproxy_prefix) if cfg.institution.ezproxy_prefix else None
         self.cn_router = DomesticCNRouter(cfg, client=client)
+        env_browser = os.environ.get("PAPERPIPE_BROWSER_FALLBACK", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+        )
+        self.enable_browser_fallback = (
+            (client is None and env_browser)
+            if enable_browser_fallback is None
+            else bool(enable_browser_fallback)
+        )
+        self.browser_capturer = browser_capturer or BrowserPdfCapturer(
+            cfg,
+            self.browser_pool,
+            registry=self.publishers,
+            carsi_broker=self.carsi_broker,
+        )
 
     def _is_chinese_paper(self, paper: PaperRecord) -> bool:
         if paper.language.lower().startswith("zh"):
@@ -237,6 +261,89 @@ class DownloadRouter:
         self.db.record_publisher_outcome(pub_id, pub_name, pub_cat, channel, "failed", analysis.reason or "no_valid_pdf")
         return "failed", pub_id, analysis.reason or "no_valid_pdf"
 
+    def _should_try_browser_capture(
+        self,
+        http_status: str,
+        channel: Literal["carsi", "webvpn"],
+    ) -> bool:
+        if not self.enable_browser_fallback:
+            return False
+        if self.browser_capturer._context_factory is None and not is_patchright_available():
+            return False
+        if http_status in ("archived", "no_entitlement"):
+            return False
+        if http_status == "needs_human_auth":
+            return self.browser_pool.has_warm_profile(channel)
+        return True
+
+    def _try_publisher_browser(
+        self,
+        paper: PaperRecord,
+        dest_pdf: Path,
+        *,
+        channel: Literal["carsi", "webvpn"],
+        pub_id: str,
+        url_rewriter: Any | None = None,
+    ) -> tuple[str, str, str]:
+        """Fallback to real Chromium + CDP Fetch interception for Cloudflare/JS/PDF-viewer sites."""
+        c_doi = canonicalize_doi(paper.doi)
+        decision = self.publishers.route(
+            doi=c_doi,
+            url=paper.url,
+            journal=paper.journal,
+            allow_site_fallback=True,
+        )
+        profile = decision.profile
+        resolved_pub = pub_id or decision.adapter_key or (
+            profile.key if profile and profile.key else "generic"
+        )
+        pub_name = profile.name if profile else "Generic Site"
+        pub_cat = (
+            "international_gxu_new"
+            if profile and profile.tier == "gxu_m2_new"
+            else ("international_builtin" if profile and not decision.is_site_fallback else "generic")
+        )
+        ent_key = f"{resolved_pub}:{safe_path_token(paper.journal or c_doi, 48)}"
+
+        article_url = paper.url or (f"https://doi.org/{c_doi}" if c_doi else "")
+        target_url = url_rewriter(article_url) if (url_rewriter and article_url) else article_url
+
+        try:
+            res = self.browser_capturer.capture(
+                paper,
+                dest_pdf,
+                channel=channel,
+                article_url=target_url,
+                pub_id=resolved_pub,
+            )
+        except Exception as exc:
+            detail = f"browser_capture_error:{type(exc).__name__}:{exc}"
+            self.db.record_publisher_outcome(resolved_pub, pub_name, pub_cat, channel, "failed", detail[:180])
+            return "failed", resolved_pub, detail
+
+        if res.status == "archived":
+            self.db.record_publisher_outcome(resolved_pub, pub_name, pub_cat, channel, "VERIFIED", res.detail[:180])
+            return "archived", resolved_pub, res.detail
+
+        if res.status == "no_entitlement":
+            self.db.set_entitlement(ent_key, pub_name, "no_entitlement", res.detail or "browser_paywall")
+            self.db.record_publisher_outcome(resolved_pub, pub_name, pub_cat, channel, "no_entitlement", res.detail[:180])
+            return "no_entitlement", resolved_pub, res.detail or "no_entitlement"
+
+        if res.status == "needs_human_auth":
+            if channel == "carsi":
+                self.carsi_broker.register_challenge(
+                    publisher=pub_name,
+                    identifier=c_doi or paper.canonical_id,
+                    reason=res.detail or "institutional_login_or_challenge_required",
+                    action_url=res.final_url or target_url,
+                )
+            self.db.record_publisher_outcome(resolved_pub, pub_name, pub_cat, channel, "needs_human_auth", res.detail[:180])
+            return "needs_human_auth", resolved_pub, res.detail or "needs_human_auth"
+
+        self.db.record_publisher_outcome(resolved_pub, pub_name, pub_cat, channel, "failed", res.detail[:180])
+        return "failed", resolved_pub, res.detail or "browser_no_valid_pdf"
+
     def download(
         self,
         paper: PaperRecord,
@@ -408,7 +515,27 @@ class DownloadRouter:
                     client=active_client,
                     cookies=carsi_cookies,
                 )
-            attempts.append({"tier": "carsi", "ok": st == "archived", "publisher": pub_id, "status": st, "detail": detail})
+                attempts.append(
+                    {"tier": "carsi", "ok": st == "archived", "publisher": pub_id, "status": st, "detail": detail}
+                )
+                if self._should_try_browser_capture(st, "carsi"):
+                    bst, bpub, bdet = self._try_publisher_browser(
+                        paper,
+                        dest_pdf,
+                        channel="carsi",
+                        pub_id=pub_id,
+                    )
+                    attempts.append(
+                        {
+                            "tier": "carsi_browser",
+                            "ok": bst == "archived",
+                            "publisher": bpub,
+                            "status": bst,
+                            "detail": bdet,
+                        }
+                    )
+                    if bst in ("archived", "no_entitlement", "needs_human_auth") or st != "needs_human_auth":
+                        st, pub_id, detail = bst, bpub, bdet
             if st == "archived":
                 return DownloadOutcome(
                     success=True,
@@ -440,7 +567,28 @@ class DownloadRouter:
                         cookies=vpn_cookies,
                         url_rewriter=self.webvpn_client.encrypt_url,
                     )
-                attempts.append({"tier": "webvpn", "ok": wst == "archived", "publisher": wpub, "status": wst, "detail": wdet})
+                    attempts.append(
+                        {"tier": "webvpn", "ok": wst == "archived", "publisher": wpub, "status": wst, "detail": wdet}
+                    )
+                    if self._should_try_browser_capture(wst, "webvpn"):
+                        bwst, bwpub, bwdet = self._try_publisher_browser(
+                            paper,
+                            dest_pdf,
+                            channel="webvpn",
+                            pub_id=wpub,
+                            url_rewriter=self.webvpn_client.encrypt_url,
+                        )
+                        attempts.append(
+                            {
+                                "tier": "webvpn_browser",
+                                "ok": bwst == "archived",
+                                "publisher": bwpub,
+                                "status": bwst,
+                                "detail": bwdet,
+                            }
+                        )
+                        if bwst == "archived":
+                            wst, wpub, wdet = bwst, bwpub, bwdet
                 if wst == "archived":
                     return DownloadOutcome(
                         success=True,

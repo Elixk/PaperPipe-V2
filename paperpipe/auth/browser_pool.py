@@ -361,8 +361,307 @@ def is_patchright_available() -> bool:
     return importlib.util.find_spec("patchright") is not None
 
 
+_SESSION_COOKIES_FILE = ".paperpipe_session_cookies.json"
+_SESSION_COOKIE_MAX_AGE_SEC = 18 * 3600
+_VALID_SAME_SITE = frozenset({"Strict", "Lax", "None"})
+
+
+def _read_singleton_lock_pid(lock_path: Path) -> int | None:
+    """Extract holder PID from Chromium's POSIX ``SingletonLock`` symlink."""
+    try:
+        if lock_path.is_symlink():
+            target = os.readlink(lock_path)
+            parts = target.rsplit("-", 1)
+            if len(parts) == 2 and parts[1].isdigit():
+                return int(parts[1])
+    except OSError:
+        return None
+    return None
+
+
+def wait_for_profile_release(
+    profile_dir: str | Path,
+    *,
+    timeout_sec: float = 8.0,
+    poll_interval_sec: float = 0.2,
+) -> bool:
+    """Wait boundedly for a previous Chromium process to release ``profile_dir``.
+
+    On POSIX, cleans up stale ``SingletonLock`` / ``SingletonSocket`` /
+    ``SingletonCookie`` files left behind by a crashed or dead PID.
+    """
+    profile = Path(profile_dir).expanduser()
+    singleton_lock = profile / "SingletonLock"
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    while True:
+        if not singleton_lock.exists() and not singleton_lock.is_symlink():
+            return True
+        pid = _read_singleton_lock_pid(singleton_lock)
+        if pid is not None and not _is_pid_alive(pid):
+            for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+                try:
+                    (profile / name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(max(0.02, poll_interval_sec))
+
+
+def _sanitize_session_cookie(cookie: dict[str, Any]) -> dict[str, Any] | None:
+    name = str(cookie.get("name") or "").strip()
+    domain = str(cookie.get("domain") or "").strip()
+    if not name or not domain or cookie.get("value") is None:
+        return None
+    expires = cookie.get("expires", -1)
+    try:
+        exp_val = float(expires) if expires is not None else -1.0
+    except (TypeError, ValueError):
+        exp_val = -1.0
+    if exp_val > 0:
+        return None
+    entry: dict[str, Any] = {
+        "name": name,
+        "value": str(cookie["value"]),
+        "domain": domain,
+        "path": str(cookie.get("path") or "/"),
+        "httpOnly": bool(cookie.get("httpOnly", False)),
+        "secure": bool(cookie.get("secure", False)),
+    }
+    same_site = str(cookie.get("sameSite") or "").strip()
+    if same_site in _VALID_SAME_SITE:
+        entry["sameSite"] = same_site
+    return entry
+
+
+def save_profile_session_cookies(
+    context: Any,
+    profile_dir: str | Path,
+    *,
+    now: float | None = None,
+) -> int:
+    """Persist session-only cookies (e.g. CARSI/Shibboleth) across Chrome restarts."""
+    try:
+        raw_cookies = context.cookies()
+    except Exception:
+        return 0
+    if not isinstance(raw_cookies, list):
+        return 0
+    session_cookies = [
+        cleaned
+        for item in raw_cookies
+        if isinstance(item, dict)
+        for cleaned in [_sanitize_session_cookie(item)]
+        if cleaned is not None
+    ]
+    profile = Path(profile_dir).expanduser()
+    profile.mkdir(parents=True, exist_ok=True)
+    target = profile / _SESSION_COOKIES_FILE
+    payload = {
+        "saved_at": time.time() if now is None else float(now),
+        "cookies": session_cookies,
+    }
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    os.replace(tmp, target)
+    return len(session_cookies)
+
+
+def restore_profile_session_cookies(
+    context: Any,
+    profile_dir: str | Path,
+    *,
+    now: float | None = None,
+    max_age_sec: float = _SESSION_COOKIE_MAX_AGE_SEC,
+) -> int:
+    """Restore recently saved session-only cookies into a persistent Chrome context."""
+    target = Path(profile_dir).expanduser() / _SESSION_COOKIES_FILE
+    if not target.is_file():
+        return 0
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    if not isinstance(raw, dict):
+        return 0
+    cur = time.time() if now is None else float(now)
+    saved_at = float(raw.get("saved_at") or 0.0)
+    if saved_at <= 0 or (cur - saved_at) > max_age_sec:
+        return 0
+    cookies = raw.get("cookies")
+    if not isinstance(cookies, list) or not cookies:
+        return 0
+    valid = [
+        cleaned
+        for item in cookies
+        if isinstance(item, dict)
+        for cleaned in [_sanitize_session_cookie(item)]
+        if cleaned is not None
+    ]
+    if not valid:
+        return 0
+    try:
+        context.add_cookies(valid)
+        return len(valid)
+    except Exception:
+        restored = 0
+        for item in valid:
+            try:
+                context.add_cookies([item])
+                restored += 1
+            except Exception:
+                continue
+        return restored
+
+
+def _enable_background_tabs(context: Any) -> None:
+    """Open new headed tabs in the background so Chrome does not steal OS focus."""
+    browser = getattr(context, "browser", None)
+    new_browser_cdp = getattr(browser, "new_browser_cdp_session", None)
+    expect_page = getattr(context, "expect_page", None)
+    if not callable(new_browser_cdp) or not callable(expect_page):
+        return
+    try:
+        cdp = new_browser_cdp()
+    except Exception:
+        return
+    open_page = context.new_page
+
+    def _new_background_page(*args: Any, **kwargs: Any) -> Any:
+        if args or kwargs:
+            return open_page(*args, **kwargs)
+        try:
+            with expect_page() as created:
+                cdp.send("Target.createTarget", {"url": "about:blank", "background": True})
+            return created.value
+        except Exception:
+            return open_page()
+
+    context.new_page = _new_background_page
+
+
+class AttachedContextProxy:
+    """Non-destructive wrapper over an already-running user browser connected via CDP.
+
+    Guarantees three invariants:
+    1. Only tabs created by this proxy (and their popups) are visible or closed.
+    2. Never writes or injects cookies into the user's running browser.
+    3. Teardown closes only owned tabs and resets ``Browser.setDownloadBehavior``
+       without closing the user's browser window.
+    """
+
+    def __init__(self, context: Any, browser: Any) -> None:
+        self._context = context
+        self._browser = browser
+        self._owned: list[Any] = []
+        self._wrapped_listeners: dict[Any, Any] = {}
+        self._page_tracker = self._track_popup
+        try:
+            context.on("page", self._page_tracker)
+        except Exception:
+            pass
+
+    @property
+    def browser(self) -> Any:
+        return self._browser
+
+    @property
+    def pages(self) -> list[Any]:
+        return [p for p in list(self._owned) if not self._is_closed(p)]
+
+    @staticmethod
+    def _is_closed(page: Any) -> bool:
+        try:
+            return bool(page.is_closed())
+        except Exception:
+            return False
+
+    def _track_popup(self, page: Any) -> None:
+        if page in self._owned:
+            return
+        try:
+            opener = page.opener()
+        except Exception:
+            opener = None
+        if opener is not None and opener in self._owned:
+            self._owned.append(page)
+
+    def new_page(self, *args: Any, **kwargs: Any) -> Any:
+        page = self._context.new_page(*args, **kwargs)
+        if page not in self._owned:
+            self._owned.append(page)
+        return page
+
+    def cookies(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return self._context.cookies(*args, **kwargs)
+
+    def add_cookies(self, _cookies: list[dict[str, Any]]) -> None:
+        """No-op: never mutate cookies inside an attached user browser."""
+        return None
+
+    def new_cdp_session(self, page: Any) -> Any:
+        return self._context.new_cdp_session(page)
+
+    def on(self, event: str, handler: Any) -> Any:
+        if event != "page":
+            return self._context.on(event, handler)
+
+        def _own_only(page: Any) -> None:
+            self._track_popup(page)
+            if page in self._owned:
+                handler(page)
+
+        self._wrapped_listeners[handler] = _own_only
+        return self._context.on(event, _own_only)
+
+    def remove_listener(self, event: str, handler: Any) -> Any:
+        target = self._wrapped_listeners.pop(handler, handler) if event == "page" else handler
+        rm = getattr(self._context, "remove_listener", None)
+        if callable(rm):
+            return rm(event, target)
+        return None
+
+    @property
+    def request(self) -> Any:
+        return getattr(self._context, "request", None)
+
+    def close_owned_tabs(self) -> None:
+        rm = getattr(self._context, "remove_listener", None)
+        if callable(rm):
+            try:
+                rm("page", self._page_tracker)
+            except Exception:
+                pass
+        for page in list(self._owned):
+            try:
+                if not self._is_closed(page):
+                    page.close()
+            except Exception:
+                pass
+        self._owned.clear()
+        new_browser_cdp = getattr(self._browser, "new_browser_cdp_session", None)
+        if callable(new_browser_cdp):
+            try:
+                new_browser_cdp().send("Browser.setDownloadBehavior", {"behavior": "default"})
+            except Exception:
+                pass
+
+
 class IsolatedBrowserPool:
-    """Manages physically isolated Patchright+Chrome persistent contexts per channel."""
+    """Manages physically isolated Patchright+Chrome persistent contexts per channel.
+
+    Supports both:
+    - Dedicated persistent Chrome profiles (with session-cookie survival across restarts,
+      bounded profile-release waits, and non-focus-stealing background tabs);
+    - Optional non-destructive CDP attach to an already-running warm user browser
+      via ``cdp_url`` or ``PAPERPIPE_BROWSER_CDP_URL``.
+    """
 
     def __init__(
         self,
@@ -375,6 +674,7 @@ class IsolatedBrowserPool:
         headless: bool | None = None,
         timeout_sec: int | None = None,
         chrome_executable: str | Path | None = None,
+        cdp_url: str | None = None,
     ) -> None:
         raw_carsi = carsi_profile_dir or (config.carsi_profile_dir if config else None)
         raw_webvpn = webvpn_profile_dir or (config.webvpn_profile_dir if config else None)
@@ -401,7 +701,10 @@ class IsolatedBrowserPool:
             )
         )
         self.chrome_executable = chrome_executable
-        self._active_contexts: dict[str, tuple[Any, Any]] = {}
+        env_cdp = os.environ.get("PAPERPIPE_BROWSER_CDP_URL", "").strip()
+        self.cdp_url = (cdp_url if cdp_url is not None else env_cdp).strip()
+        # Maps channel -> (pw, context, is_attached, profile_dir)
+        self._active_contexts: dict[str, tuple[Any, Any, bool, Path]] = {}
 
     def get_profile_dir(self, channel: Literal["carsi", "webvpn"]) -> Path:
         if channel == "carsi":
@@ -409,6 +712,24 @@ class IsolatedBrowserPool:
         if channel == "webvpn":
             return self.webvpn_profile_dir
         raise ValueError(f"IsolatedBrowserPool only manages 'carsi' or 'webvpn', got {channel!r}")
+
+    def has_warm_profile(self, channel: Literal["carsi", "webvpn"]) -> bool:
+        """Return True if a warm CDP browser or initialized persistent profile exists."""
+        if self.cdp_url:
+            return True
+        profile = self.get_profile_dir(channel)
+        return any(
+            (profile / rel).is_file()
+            for rel in (
+                _SESSION_COOKIES_FILE,
+                Path("Default") / "Cookies",
+                Path("Default") / "Network" / "Cookies",
+            )
+        )
+
+    def is_cdp_attached(self, channel: Literal["carsi", "webvpn"]) -> bool:
+        entry = self._active_contexts.get(channel)
+        return bool(entry[2]) if entry is not None else bool(self.cdp_url)
 
     def active_channel_status(self) -> dict[str, Any]:
         return self.lock.active_status()
@@ -421,7 +742,7 @@ class IsolatedBrowserPool:
         proxy: dict[str, str] | None = None,
         args: list[str] | None = None,
     ) -> tuple[Any, Any]:
-        """Launch an isolated persistent Patchright+Chrome context under the channel lock."""
+        """Launch an isolated persistent Patchright+Chrome context (or attach via CDP) under lock."""
         validate_isolated_profiles(self.carsi_profile_dir, self.webvpn_profile_dir)
         profile_dir = self.get_profile_dir(channel)
         profile_dir.mkdir(parents=True, exist_ok=True)
@@ -431,6 +752,17 @@ class IsolatedBrowserPool:
         try:
             from patchright.sync_api import sync_playwright
 
+            pw = sync_playwright().start()
+
+            if self.cdp_url:
+                browser = pw.chromium.connect_over_cdp(self.cdp_url)
+                raw_ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+                wrapped = AttachedContextProxy(raw_ctx, browser)
+                page = wrapped.new_page()
+                self._active_contexts[channel] = (pw, wrapped, True, profile_dir)
+                return wrapped, page
+
+            wait_for_profile_release(profile_dir)
             effective_headless = self.headless if headless is None else headless
             switches = list(
                 dict.fromkeys(
@@ -459,10 +791,20 @@ class IsolatedBrowserPool:
             if not effective_headless:
                 launch_opts["no_viewport"] = True
 
-            pw = sync_playwright().start()
-            context = pw.chromium.launch_persistent_context(str(profile_dir), **launch_opts)
+            try:
+                context = pw.chromium.launch_persistent_context(str(profile_dir), **launch_opts)
+            except Exception:
+                if sys.platform == "win32" and launch_opts.get("channel") != "msedge":
+                    fallback_opts = {k: v for k, v in launch_opts.items() if k != "executable_path"}
+                    fallback_opts["channel"] = "msedge"
+                    context = pw.chromium.launch_persistent_context(str(profile_dir), **fallback_opts)
+                else:
+                    raise
+            restore_profile_session_cookies(context, profile_dir)
+            if not effective_headless:
+                _enable_background_tabs(context)
             page = context.pages[0] if context.pages else context.new_page()
-            self._active_contexts[channel] = (pw, context)
+            self._active_contexts[channel] = (pw, context, False, profile_dir)
             return context, page
         except Exception:
             if pw is not None:
@@ -476,11 +818,21 @@ class IsolatedBrowserPool:
     def close_channel(self, channel: Literal["carsi", "webvpn"]) -> None:
         entry = self._active_contexts.pop(channel, None)
         if entry is not None:
-            pw, context = entry
-            try:
-                context.close()
-            except Exception:
-                pass
+            pw, context, is_attached, profile_dir = entry
+            if is_attached:
+                try:
+                    context.close_owned_tabs()
+                except Exception:
+                    pass
+            else:
+                try:
+                    save_profile_session_cookies(context, profile_dir)
+                except Exception:
+                    pass
+                try:
+                    context.close()
+                except Exception:
+                    pass
             try:
                 pw.stop()
             except Exception:
@@ -592,6 +944,7 @@ class JsonCookieStore:
 
 
 __all__ = [
+    "AttachedContextProxy",
     "AuthChannel",
     "AuthChannelConflictError",
     "ExclusiveAuthChannelLock",
@@ -601,5 +954,8 @@ __all__ = [
     "VALID_AUTH_CHANNELS",
     "find_chrome_executable",
     "is_patchright_available",
+    "restore_profile_session_cookies",
+    "save_profile_session_cookies",
     "validate_isolated_profiles",
+    "wait_for_profile_release",
 ]

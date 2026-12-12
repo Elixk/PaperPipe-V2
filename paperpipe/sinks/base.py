@@ -16,7 +16,7 @@ class SyncOutcome(BaseModel):
     sink_name: str
     canonical_id: str = ""
     ok: bool
-    status: Literal["pending", "synced", "parsing", "ready", "failed"] = "synced"
+    status: Literal["pending", "synced", "parsing", "ready", "failed", "quarantined"] = "synced"
     skipped_already_synced: bool = False
     remote_document_id: str = ""
     remote_dataset_id: str = ""

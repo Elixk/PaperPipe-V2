@@ -246,7 +246,7 @@ def create_app(
                 skip_screening=payload.skip_screening,
                 trigger="api",
             )
-            return {"ok": True, "mode": "sync", "run": run.model_dump()}
+            return {"ok": run.status != "failed", "mode": "sync", "run": run.model_dump()}
         background_tasks.add_task(
             svc.run_topic,
             slug,

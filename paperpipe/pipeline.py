@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,7 @@ from .screening.llm import LLMScreener
 from .screening.rules import RulePreFilter
 from .sinks.base import BaseSink
 from .sinks.cropcanon import CropCanonSink
+from .sinks.cropcanon_files import CropCanonFileSink
 from .sinks.ragflow import RAGFlowSink
 
 DOMESTIC_CN_MATRIX_ENTRIES = [
@@ -223,6 +224,7 @@ class PaperPipeService:
         skip_screening: bool = False,
         trigger: str = "manual",
         sinks: list[BaseSink] | None = None,
+        allow_institutional: bool = True,
         now: datetime | None = None,
     ) -> RunRecord:
         topic = self.db.get_topic(topic_slug)
@@ -235,11 +237,15 @@ class PaperPipeService:
             trigger=trigger,
             status="running",
         )
+        if now is not None:
+            stamp = now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
+            run.started_at = stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
         self.db.create_run(run)
         warnings: list[str] = []
 
         try:
-            candidates, disc_warns = self.discovery.discover_topic(topic)
+            candidates, disc_warns = (self.discovery.discover_topic(topic, now=now)
+                                      if topic.lookback_days else self.discovery.discover_topic(topic))
             warnings.extend(disc_warns)
             run.discovered_count = len(candidates)
             requires_rank = False
@@ -259,6 +265,11 @@ class PaperPipeService:
                     run.skipped_existing += 1
                 elif rec.status == "queued":
                     ready_queue.append(rec)
+                elif (topic.lookback_days and rec.topic_slug == topic.slug and rec.status == "failed"
+                      and rec.error_code == "oa_not_available" and (allow_institutional or rec.oa_url or rec.doi)):
+                    # Requeue only on rediscovery, not every polling tick. Overflow survives restart.
+                    self.db.update_download_state(rec.canonical_id, status="queued")
+                    ready_queue.append(rec.model_copy(update={"status": "queued", "error_code": "", "error_detail": ""}))
                 elif rec.status == "discovered":
                     # Rule pre-filter before LLM screening
                     decision = self.rule_filter.evaluate(rec, topic)
@@ -310,53 +321,30 @@ class PaperPipeService:
 
             run.screened_pass_count = len(ready_queue)
 
+            sync_failed = 0
             for rec in ready_queue[:limit]:
-                outcome = self.router.download(rec, now=now)
-                if outcome.success and outcome.pdf_path:
-                    asset = self.archiver.archive(
-                        rec,
-                        Path(outcome.pdf_path),
-                        channel=outcome.channel,
-                    )
-                    self.db.update_download_state(
-                        rec.canonical_id,
-                        status="archived",
-                        download_channel=outcome.channel,
-                        pdf_path=str(asset.pdf_path),
-                        md_path=str(asset.md_path),
-                        meta_path=str(asset.meta_path),
-                        bib_path=str(asset.bib_path),
-                        sha256=asset.sha256,
-                        pages=asset.pages,
-                        size_bytes=asset.size_bytes,
-                        md_chars=asset.md_chars,
-                        parser_used=asset.parser_used,
-                    )
+                updated, outcome = self._download_record(rec, now=now, allow_institutional=allow_institutional)
+                if updated.status == "archived":
                     run.downloaded_count += 1
-                    archived_rec = self.db.get_paper(rec.canonical_id)
-                    if archived_rec and sinks:
-                        for sink in sinks:
-                            try:
-                                sink.push(archived_rec)
-                            except Exception as sink_exc:
-                                warnings.append(f"sink_error:{sink.name}:{sink_exc}")
+                    for sink in sinks or []:
+                        try:
+                            result = sink.push(updated)
+                            if not result.ok:
+                                sync_failed += 1
+                                warnings.append(f"sink_error:{sink.name}:{result.status}")
+                        except Exception as sink_exc:
+                            sync_failed += 1
+                            warnings.append(f"sink_error:{sink.name}:{type(sink_exc).__name__}")
+                elif outcome.status == "needs_human_auth":
+                    run.needs_auth_count += 1
+                elif outcome.status == "deferred_window":
+                    run.deferred_window_count += 1
                 else:
-                    self.db.update_download_state(
-                        rec.canonical_id,
-                        status=outcome.status,
-                        download_channel=outcome.channel,
-                        error_code=outcome.error_code,
-                        error_detail=outcome.error_detail,
-                    )
-                    if outcome.status == "needs_human_auth":
-                        run.needs_auth_count += 1
-                    elif outcome.status == "deferred_window":
-                        run.deferred_window_count += 1
-                    else:
-                        run.failed_count += 1
+                    run.failed_count += 1
 
-            run.status = "completed"
-            run.summary = {"warnings": warnings}
+            incomplete = bool(topic.lookback_days and disc_warns)
+            run.status = "failed" if sync_failed or (incomplete and not candidates) else "completed"
+            run.summary = {"warnings": warnings, "sync_failed": sync_failed, "window_incomplete": incomplete}
             run.finished_at = utc_now_iso()
             self.db.finish_run(run)
             return run
@@ -406,14 +394,20 @@ class PaperPipeService:
 
     def fetch_candidate(
         self, cand: CandidatePaper, *, topic_slug: str = "ad-hoc",
-        force: bool = False, now: datetime | None = None,
+        force: bool = False, now: datetime | None = None, allow_institutional: bool = True,
     ) -> tuple[PaperRecord, DownloadOutcome | None]:
         """Archive a resolved candidate; return the actual route outcome for new jobs."""
         rec, _ = self.db.upsert_candidate(cand, topic_slug)
         if rec.status == "archived" and not force and rec.pdf_path and Path(rec.pdf_path).is_file():
             return rec, None
 
-        outcome = self.router.download(rec, now=now)
+        return self._download_record(rec, now=now, allow_institutional=allow_institutional)
+
+    def _download_record(
+        self, rec: PaperRecord, *, now: datetime | None, allow_institutional: bool,
+    ) -> tuple[PaperRecord, DownloadOutcome]:
+        outcome = (self.router.download(rec, now=now) if allow_institutional
+                   else self.router.download(rec, now=now, allow_institutional=False))
         if outcome.success and outcome.pdf_path:
             asset = self.archiver.archive(rec, Path(outcome.pdf_path), channel=outcome.channel)
             self.db.update_download_state(
@@ -442,6 +436,19 @@ class PaperPipeService:
         if updated is None:
             raise RuntimeError("Paper record disappeared during archive")
         return updated, outcome
+
+    def resume_topic_downloads(
+        self, topic_slug: str, *, limit: int, now: datetime | None, allow_institutional: bool,
+    ) -> list[PaperRecord]:
+        """Drain earlier pages even when today's discovery is no longer due."""
+        topic = self.db.get_topic(topic_slug)
+        if not topic or not topic.enabled or limit <= 0:
+            return []
+        pending = []
+        if allow_institutional and self.window_guard.evaluate(now).allowed:
+            pending = self.db.list_papers(topic_slug=topic_slug, status="deferred_window", limit=limit)
+        pending.extend(self.db.list_papers(topic_slug=topic_slug, status="queued", limit=limit - len(pending)))
+        return [self._download_record(p, now=now, allow_institutional=allow_institutional)[0] for p in pending]
 
     def import_v1_library(self, library_dir: Path | str | None = None) -> dict[str, Any]:
         return import_v1_library(library_dir or self.cfg.library_dir, self.db)
@@ -476,6 +483,9 @@ class PaperPipeService:
             return export_zotero_json(papers)
         raise ValueError(f"Unsupported citation export format: {fmt}")
 
+    def cropcanon_files(self) -> CropCanonFileSink:
+        return CropCanonFileSink(self.cfg, self.db, self._client)
+
     def sync_paper(self, canonical_id: str, sink_name: str, *, force: bool = False) -> dict[str, Any]:
         rec = self.db.get_paper(canonical_id)
         if not rec:
@@ -484,6 +494,8 @@ class PaperPipeService:
         if name == "ragflow":
             sink: BaseSink = RAGFlowSink(db=self.db, cfg=self.cfg.sinks, client=self._client)
         elif name == "cropcanon":
+            if self.cfg.sinks.cropcanon_kb_id or self.cfg.sinks.cropcanon_topic:
+                return self.cropcanon_files().push(rec, force=force).model_dump()
             sink = CropCanonSink(db=self.db, cfg=self.cfg.sinks, client=self._client)
         else:
             raise ValueError(f"Unsupported sink: {sink_name}")

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -181,6 +183,58 @@ class OpenAlexSource(BaseInternationalSource):
     base_url = "https://api.openalex.org/works"
     api_key_env = "OPENALEX_API_KEY"
 
+    def resolve_api_key(self) -> str:
+        key = super().resolve_api_key()
+        path = os.environ.get("OPENALEX_API_KEY_FILE")
+        if not key and path:
+            try:
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                with os.fdopen(os.open(path, flags), "rb") as handle:
+                    info = os.fstat(handle.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+                        raise SourceConfigError("Invalid OpenAlex key file")
+                    if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                        raise SourceConfigError("OpenAlex key file must be private")
+                    key = handle.read(4097).decode("ascii").strip()
+            except (OSError, UnicodeError):
+                raise SourceConfigError("Cannot read OpenAlex key file") from None
+            if not key:
+                raise SourceConfigError("Empty OpenAlex key file")
+        if key and not (key.isascii() and key.isprintable() and not any(c.isspace() for c in key)):
+            raise SourceConfigError("Invalid OpenAlex key")
+        return key
+
+    def _default_headers(self) -> dict[str, str]:
+        headers = super()._default_headers()
+        if key := self.resolve_api_key():
+            # URLs appear in HTTP client diagnostics and exception messages.
+            headers["Authorization"] = f"Bearer {key}"
+        return headers
+
+    def publication_page(self, query: str, start: str, end: str, page: int, size: int,
+                         client: httpx.Client | None) -> tuple[list[CandidatePaper], int, int]:
+        params = {
+            "search.title_and_abstract": query, "per_page": size, "page": page,
+            "filter": f"from_publication_date:{start},to_publication_date:{end},type:article|review,is_retracted:false",
+        }
+        if self.mailto:
+            params["mailto"] = self.mailto
+        response = self._request("GET", self.base_url, client=client, params=params)
+        _response_or_raise(response, self.name)
+        body = response.json()
+        works = body["results"]
+        papers = []
+        for work in works:
+            if work.get("is_retracted") or work.get("type") not in ("article", "review"):
+                continue
+            item = self._parse_work(work)
+            if item:
+                locations = [work.get("best_oa_location"), work.get("primary_location"), *(work.get("locations") or [])]
+                item.oa_url = next((loc["pdf_url"] for loc in locations if loc and loc.get("is_oa")
+                                    and loc.get("pdf_url")), str((work.get("open_access") or {}).get("oa_url") or ""))
+                papers.append(item)
+        return papers, len(works), int(body["meta"]["count"])
+
     def search(
         self,
         query: str,
@@ -196,9 +250,6 @@ class OpenAlexSource(BaseInternationalSource):
         }
         if year_from:
             params["filter"] = f"from_publication_date:{int(year_from)}-01-01"
-        api_key = self.resolve_api_key()
-        if api_key:
-            params["api_key"] = api_key
         if self.mailto:
             params["mailto"] = self.mailto
 
@@ -222,9 +273,6 @@ class OpenAlexSource(BaseInternationalSource):
         if not clean_doi:
             return None
         params: dict[str, Any] = {}
-        api_key = self.resolve_api_key()
-        if api_key:
-            params["api_key"] = api_key
         if self.mailto:
             params["mailto"] = self.mailto
         url = f"{self.base_url}/https://doi.org/{quote(clean_doi, safe='')}"
@@ -430,6 +478,37 @@ class CrossrefSource(BaseInternationalSource):
     name = "crossref"
     display_name = "Crossref"
     base_url = "https://api.crossref.org/works"
+
+    def publication_page(self, query: str, start: str, end: str, page: int, size: int,
+                         client: httpx.Client | None) -> tuple[list[CandidatePaper], int, int]:
+        params = {
+            "query.bibliographic": query, "rows": size, "offset": (page - 1) * size,
+            "filter": f"from-pub-date:{start},until-pub-date:{end},type:journal-article",
+        }
+        if self.mailto:
+            params["mailto"] = self.mailto
+        response = self._request("GET", self.base_url, client=client, params=params)
+        _response_or_raise(response, self.name)
+        message = response.json()["message"]
+        items = message["items"]
+        papers = []
+        for item in items:
+            # Don't turn a year-only print date into January 1 or use a deposit date.
+            for field in ("published", "published-online", "published-print"):
+                parts = (item.get(field) or {}).get("date-parts") or []
+                if not parts or len(parts[0]) < 3:
+                    continue
+                try:
+                    date = datetime(*parts[0][:3]).date().isoformat()
+                except (ValueError, TypeError, OverflowError):
+                    continue
+                if start <= date <= end:
+                    paper = _parse_crossref_item(item, source_name=self.name)
+                    if paper:
+                        paper.published_date, paper.year = date, int(date[:4])
+                        papers.append(paper)
+                    break
+        return papers, len(items), int(message["total-results"])
 
     def search(
         self,

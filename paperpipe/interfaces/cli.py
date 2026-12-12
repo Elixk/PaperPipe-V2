@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import typer
@@ -64,15 +65,19 @@ def cmd_topic_add(
     queries: str = typer.Option("", "--queries", help="Semicolon-separated queries"),
     rss: str = typer.Option("", "--rss", help="Semicolon-separated RSS URLs"),
     rss_filter: str = typer.Option("", "--rss-filter", help="Boolean RSS filter expression"),
-    sources: str = typer.Option("arxiv,openalex,crossref", "--sources"),
+    sources: str | None = typer.Option(None, "--sources"),
     description: str = typer.Option("", "--description"),
     max_per_query: int = typer.Option(10, "--max-per-query"),
+    lookback_days: int | None = typer.Option(None, "--lookback-days", min=1, max=366),
+    max_pages: int = typer.Option(5, "--max-pages", min=1, max=20),
     min_score: float = typer.Option(6.0, "--min-score"),
     year_from: int | None = typer.Option(None, "--year-from"),
     min_if: float | None = typer.Option(None, "--min-if"),
     home: str | None = typer.Option(None, "--home"),
 ) -> None:
     """Create or update a research topic."""
+    if sources is None:
+        sources = "openalex,crossref" if lookback_days else "arxiv,openalex,crossref"
     svc = _svc(home)
     topic = svc.db.upsert_topic(
         TopicCreate(
@@ -84,6 +89,8 @@ def cmd_topic_add(
             rss_boolean_filter=rss_filter,
             sources=[s.strip() for s in sources.split(",") if s.strip()],
             max_per_query=max_per_query,
+            lookback_days=lookback_days,
+            max_pages=max_pages,
             min_score=min_score,
             year_from=year_from,
             min_if=min_if,
@@ -117,6 +124,8 @@ def cmd_run(
     sinks = [LocalExportSink(Path(export_dir))] if export_dir else None
     run = svc.run_topic(topic_slug, limit=limit, skip_screening=skip_screening, sinks=sinks)
     typer.echo(json.dumps(run.model_dump(), ensure_ascii=False, indent=2))
+    if run.status == "failed":
+        raise typer.Exit(1)
 
 
 @app.command("fetch")
@@ -201,19 +210,53 @@ def cmd_mcp(
     run_mcp_server(cfg, transport=transport)
 
 
+@app.command("cropcanon-sync")
+def cmd_cropcanon_sync(
+    home: str | None = typer.Option(None, "--home"),
+    limit: int = typer.Option(10, "--limit", min=1, max=100),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    retry_failed: bool = typer.Option(False, "--retry-failed"),
+) -> None:
+    """Transfer or recheck a bounded batch of archived PDFs, without fetching new papers."""
+    try:
+        sink = _svc(home).cropcanon_files()
+        if dry_run:
+            candidates = sink.due(now=int(time.time()), limit=limit, retry_failed=retry_failed)
+            typer.echo(json.dumps({"dry_run": True, "selected": len(candidates),
+                                   "bytes": sum(p.size_bytes for p in candidates), "sink": sink.name}))
+            return
+        results = sink.drain(limit=limit, retry_failed=retry_failed)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+    ok = all(item.ok for item in results)
+    typer.echo(json.dumps({"ok": ok, "deliveries": [item.model_dump() for item in results]}))
+    if not ok:
+        raise typer.Exit(1)
+
+
 @app.command("daemon")
 def cmd_daemon(
     once: bool = typer.Option(True, "--once/--loop"),
     home: str | None = typer.Option(None, "--home"),
+    cropcanon: bool = typer.Option(False, "--cropcanon", help="Run only the bound topic and its PDF deliveries"),
+    limit: int = typer.Option(10, "--limit", min=1, max=100),
 ) -> None:
     """Run CARSI-window-aware scheduled paper collection daemon."""
     from time import sleep
 
     svc = _svc(home)
-    daemon = PaperPipeDaemon(svc.db, svc.cfg, service=svc)
+    try:
+        delivery = svc.cropcanon_files() if cropcanon else None
+        if delivery and svc.db.get_topic(delivery.topic) is None:
+            raise ValueError("CROPCANON_TOPIC not found")
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+    daemon = PaperPipeDaemon(svc.db, svc.cfg, service=svc, cropcanon=delivery, download_limit=limit)
     while True:
         report = daemon.tick()
         typer.echo(json.dumps(report.model_dump(), ensure_ascii=False, indent=2))
         if once:
+            if cropcanon and not report.ok:
+                raise typer.Exit(1)
             break
         sleep(daemon.poll_interval_sec)

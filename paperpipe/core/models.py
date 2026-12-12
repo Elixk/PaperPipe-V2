@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 PaperStatus = Literal[
     "discovered",
@@ -165,6 +165,15 @@ class TopicCreate(BaseModel):
     discipline_profile: str = ""
     enable_snowball: bool = False
     snowball_depth: int = Field(default=1, ge=1, le=3)
+    lookback_days: int | None = Field(default=None, ge=1, le=366)
+    max_pages: int = Field(default=5, ge=1, le=20)
+
+    @model_validator(mode="after")
+    def validate_window(self) -> "TopicCreate":
+        if self.lookback_days and (self.rss_urls or not self.sources or not any(q.strip() for q in self.queries)
+                                   or set(self.sources) - {"openalex", "crossref"}):
+            raise ValueError("lookback_days requires queries and only openalex/crossref sources, without RSS")
+        return self
 
 
 class Topic(TopicCreate):
@@ -282,10 +291,12 @@ class SyncRecord(BaseModel):
     sink_name: str
     remote_document_id: str = ""
     remote_dataset_id: str = ""
-    status: Literal["pending", "synced", "parsing", "ready", "failed"] = "synced"
+    status: Literal["pending", "synced", "parsing", "ready", "failed", "quarantined"] = "synced"
     content_sha256: str = ""
     detail: str = ""
     synced_at: str = Field(default_factory=utc_now_iso)
+    retry_at: int = 0
+    failures: int = 0
 
 
 class AuthChallengeTask(BaseModel):

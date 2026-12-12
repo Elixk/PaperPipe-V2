@@ -134,6 +134,9 @@ class SinkConfig:
     cropcanon_api_key_env: str = "CROPCANON_API_KEY"
     webhook_url: str = ""
     alert_webhook_url: str = ""
+    cropcanon_kb_id: str = ""
+    cropcanon_topic: str = ""
+    cropcanon_allow_institutional: bool = False
 
 
 @dataclass
@@ -288,6 +291,9 @@ def load_config(root_override: str | Path | None = None) -> PaperPipeConfig:
         ragflow_base_url=os.environ.get("RAGFLOW_BASE_URL", "").strip(),
         ragflow_dataset_id=os.environ.get("RAGFLOW_DATASET_ID", "").strip(),
         cropcanon_base_url=os.environ.get("CROPCANON_BASE_URL", "").strip(),
+        cropcanon_kb_id=os.environ.get("CROPCANON_KB_ID", "").strip(),
+        cropcanon_topic=os.environ.get("CROPCANON_TOPIC", "").strip(),
+        cropcanon_allow_institutional=os.environ.get("CROPCANON_ALLOW_INSTITUTIONAL") == "1",
         webhook_url=os.environ.get("PAPERPIPE_WEBHOOK_URL", "").strip(),
         alert_webhook_url=os.environ.get("PAPERPIPE_ALERT_WEBHOOK_URL", "").strip(),
     )

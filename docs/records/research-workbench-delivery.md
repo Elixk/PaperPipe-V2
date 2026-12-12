@@ -34,4 +34,4 @@ Comet 正式独立验收：20 项中 14 项通过，6 项受阻。阻塞集中�
 - **机构会话、中文全文与新版工作台实机核验**：结合同日目标运行机广西大学活跃 CARSI 实测（ProQuest `accountid=27403` 20.6 MB / 38 页 PDF 四件套、CUP/GSP 机构识别与无权限判定、万方/人大复印/皮书自动联邦签入 `gxu_recognized=true`、`vpn.gxu.edu.cn` OS TrustStore HTTP 200、12 页中文期刊 PDF 转 24,601 字 0 `\ufffd` Markdown 四件套及 V1 2 篇历史库只读导入），并在隔离端口 `8766` 以真实 macOS Chrome 核验新版工作台 6 大视图（`console_errors = 0`、`page_errors = 0`），测完已释放临时端口且未改动系统代理与 V1 `8765`。
 - **仍保留的客观限制**：目标运行机已有 `llm.json` 密钥受 macOS 钥匙串单项 ACL 保护，非交互式 SSH 返回 `rc=36 (errSecInteractionNotAllowed)`，未绕过系统权限边界强读；内置等级目录仍保持 8 条可溯源记录、旧版非工作台跨域写接口保持 V1 兼容口径。
 
-使用方法见 [README](../../README.md#使用科研工作台)，逐项证据见 [本轮 Comet 验收](../comet/changes/paperpipe-v2-universal/verification.md) 与 [实机与离线验收矩阵](../VERIFICATION_MATRIX.md)。
+使用方法见 [README](../../README.md#使用科研工作台)，逐项证据见 [本轮 Comet 验收](../comet/archive/2026-12-02-paperpipe-v2-universal/verification.md) 与 [实机与离线验收矩阵](../VERIFICATION_MATRIX.md)。新版文件交付与历史 JSON 测试的区别见 [CropCanon 接入说明](cropcanon-integration.md)。

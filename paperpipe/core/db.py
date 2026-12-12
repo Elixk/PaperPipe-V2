@@ -128,6 +128,8 @@ CREATE TABLE IF NOT EXISTS sync_records (
     content_sha256 TEXT NOT NULL DEFAULT '',
     detail TEXT NOT NULL DEFAULT '',
     synced_at TEXT NOT NULL,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (canonical_id, sink_name)
 );
 
@@ -233,6 +235,10 @@ class PaperPipeDB:
             "runs": [
                 ("deferred_window_count", "INTEGER NOT NULL DEFAULT 0"),
             ],
+            "sync_records": [
+                ("retry_at", "INTEGER NOT NULL DEFAULT 0"),
+                ("failures", "INTEGER NOT NULL DEFAULT 0"),
+            ],
         }
         for table, cols in migrations.items():
             existing = {
@@ -282,6 +288,8 @@ class PaperPipeDB:
             "discipline_profile": data.discipline_profile,
             "enable_snowball": data.enable_snowball,
             "snowball_depth": data.snowball_depth,
+            "lookback_days": data.lookback_days,
+            "max_pages": data.max_pages,
         }
         with self._connect() as conn:
             conn.execute(
@@ -372,6 +380,8 @@ class PaperPipeDB:
             discipline_profile=extra.get("discipline_profile", ""),
             enable_snowball=bool(extra.get("enable_snowball", False)),
             snowball_depth=int(extra.get("snowball_depth", 1)),
+            lookback_days=extra.get("lookback_days"),
+            max_pages=extra.get("max_pages", 5),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -400,6 +410,9 @@ class PaperPipeDB:
                 else existing.abstract
             )
             new_oa = existing.oa_url or candidate.oa_url
+            if (existing.topic_slug == topic_slug and existing.status == "failed"
+                    and existing.error_code == "oa_not_available" and candidate.oa_url):
+                new_oa = candidate.oa_url.strip() or existing.oa_url
             new_url = existing.url or candidate.url
             new_journal = existing.journal or candidate.journal
             new_year = existing.year or candidate.year
@@ -913,35 +926,82 @@ class PaperPipeDB:
 
     # ---------------- Sync Records (RAGFlow / CropCanon bidirectional tracking) ----------------
 
+    @staticmethod
+    def _write_sync(conn: sqlite3.Connection, rec: SyncRecord) -> None:
+        conn.execute(
+            """INSERT INTO sync_records (canonical_id,sink_name,remote_document_id,remote_dataset_id,
+                    status,content_sha256,detail,synced_at,retry_at,failures)
+               VALUES (:canonical_id,:sink_name,:remote_document_id,:remote_dataset_id,
+                    :status,:content_sha256,:detail,:synced_at,:retry_at,:failures)
+               ON CONFLICT(canonical_id,sink_name) DO UPDATE SET
+                    remote_document_id=excluded.remote_document_id, remote_dataset_id=excluded.remote_dataset_id,
+                    status=excluded.status, content_sha256=excluded.content_sha256, detail=excluded.detail,
+                    synced_at=excluded.synced_at, retry_at=excluded.retry_at, failures=excluded.failures""",
+            rec.model_dump(),
+        )
+
     def upsert_sync_record(self, rec: SyncRecord) -> SyncRecord:
+        rec.synced_at = rec.synced_at or utc_now_iso()
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO sync_records (
-                    canonical_id, sink_name, remote_document_id, remote_dataset_id,
-                    status, content_sha256, detail, synced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(canonical_id, sink_name) DO UPDATE SET
-                    remote_document_id = excluded.remote_document_id,
-                    remote_dataset_id = excluded.remote_dataset_id,
-                    status = excluded.status,
-                    content_sha256 = excluded.content_sha256,
-                    detail = excluded.detail,
-                    synced_at = excluded.synced_at
-                """,
-                (
-                    rec.canonical_id,
-                    rec.sink_name,
-                    rec.remote_document_id,
-                    rec.remote_dataset_id,
-                    rec.status,
-                    rec.content_sha256,
-                    rec.detail,
-                    rec.synced_at or utc_now_iso(),
-                ),
-            )
-        self.mark_synced(rec.canonical_id, rec.sink_name)
+            self._write_sync(conn, rec)
+            row = conn.execute("SELECT synced_targets_json FROM papers WHERE canonical_id=?",
+                               (rec.canonical_id,)).fetchone()
+            if row:
+                targets = json.loads(row[0] or "[]")
+                # Existing sinks keep their original receipt semantics. File delivery needs a verified GET.
+                ready = rec.status == "ready" if rec.sink_name.startswith("cropcanon-file:") else rec.status != "failed"
+                if ready and rec.sink_name not in targets:
+                    targets.append(rec.sink_name)
+                elif not ready and rec.sink_name in targets:
+                    targets.remove(rec.sink_name)
+                else:
+                    return rec
+                conn.execute("UPDATE papers SET synced_targets_json=?,updated_at=? WHERE canonical_id=?",
+                             (json.dumps(targets), utc_now_iso(), rec.canonical_id))
         return rec
+
+    def delivery_candidates(
+        self, sink: str, topic: str, *, now: int, limit: int, allow_institutional: bool, retry_failed: bool,
+    ) -> list[PaperRecord]:
+        """Archived files form the durable queue, including archives made before a crash."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT p.* FROM papers p LEFT JOIN sync_records s
+                   ON s.canonical_id=p.canonical_id AND s.sink_name=?
+                   WHERE p.topic_slug=? AND p.status='archived'
+                     AND (p.download_channel GLOB 'oa:*' OR (? AND (
+                          p.download_channel GLOB 'carsi:*' OR p.download_channel GLOB 'webvpn:*'
+                          OR p.download_channel GLOB 'ezproxy:*')))
+                     AND NOT EXISTS (SELECT 1 FROM sync_records cooldown
+                         WHERE cooldown.sink_name=? AND cooldown.detail IN ('http_429','http_503')
+                           AND cooldown.retry_at>?)
+                     AND (s.canonical_id IS NULL OR s.content_sha256<>p.sha256
+                          OR (s.status IN ('pending','parsing') AND s.retry_at<=?)
+                          OR (? AND s.status IN ('failed','quarantined')))
+                   ORDER BY CASE WHEN s.retry_at>0 THEN s.retry_at ELSE strftime('%s',p.created_at)+0 END,
+                            p.canonical_id LIMIT ?""",
+                (sink, topic, allow_institutional, sink, now, now, retry_failed, limit),
+            ).fetchall()
+        return [self._row_to_paper(row) for row in rows]
+
+    def claim_delivery(self, rec: SyncRecord, now: int, retry_failed: bool) -> tuple[SyncRecord, bool]:
+        """Reserve one transfer across CLI and daemon processes. Never hold SQLite during HTTP."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM sync_records WHERE canonical_id=? AND sink_name=?",
+                               (rec.canonical_id, rec.sink_name)).fetchone()
+            if row and row["content_sha256"] == rec.content_sha256:
+                rec = SyncRecord(**dict(row))
+                if rec.status in ("failed", "quarantined"):
+                    if not retry_failed:
+                        return rec, False
+                elif rec.status not in ("pending", "parsing") or rec.retry_at > now:
+                    return rec, False
+            rec.status = "pending"
+            rec.retry_at = now + 300
+            rec.detail = "in_flight"
+            self._write_sync(conn, rec)
+            return rec, True
 
     def get_sync_record(self, canonical_id: str, sink_name: str) -> SyncRecord | None:
         with self._connect() as conn:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import httpx
 
 from ..core.config import PaperPipeConfig
@@ -14,6 +16,8 @@ from .international import (
     reconstruct_openalex_abstract,
 )
 from .metrics import JournalMetricsEngine, recommend_sources_for_discipline
+from .international.base import SourceConfigError
+from .international.sources import CrossrefSource, OpenAlexSource
 from .rss import RSSMonitor
 
 
@@ -41,11 +45,46 @@ class DiscoveryEngine:
             "domestic_cn": self.cn_registry.list_sources(),
         }
 
+    def _daily(self, topic: Topic, client: httpx.Client | None, now: datetime | None):
+        local = timezone(timedelta(hours=8))
+        moment = now or datetime.now(local)
+        today = (moment.astimezone(local) if moment.tzinfo else moment).date()
+        first = today - timedelta(days=(topic.lookback_days or 1) - 1)
+        start = max(first.isoformat(), f"{topic.year_from or 1:04d}-01-01")
+        end = today.isoformat()
+        papers, warnings = [], []
+        if start > end:
+            return papers, ["publication window precedes year_from"]
+        for name in dict.fromkeys(topic.sources):
+            source = self.intl_registry.get(name)
+            if not isinstance(source, (OpenAlexSource, CrossrefSource)):
+                raise ValueError(f"Unsupported daily source: {name}")
+            try:
+                for query in dict.fromkeys(q.strip() for q in topic.queries if q.strip()):
+                    seen = 0
+                    for page in range(1, topic.max_pages + 1):
+                        batch, count, total = source.publication_page(
+                            query, start, end, page, topic.max_per_query, client)
+                        papers.extend(p for p in batch if start <= p.published_date <= end)
+                        seen += count
+                        if seen >= total:
+                            break
+                        if count < topic.max_per_query or page == topic.max_pages:
+                            warnings.append(f"{name}: incomplete window ({seen}/{total})")
+                            break
+            except httpx.HTTPStatusError as exc:
+                # A provider cooldown must not discard earlier pages or prevent another source running.
+                warnings.append(f"{name}: HTTP {exc.response.status_code}, window incomplete")
+            except (SourceConfigError, httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError) as exc:
+                warnings.append(f"{name}: {type(exc).__name__}, window incomplete")
+        return papers, warnings
+
     def discover_topic(
         self,
         topic: Topic,
         *,
         client: httpx.Client | None = None,
+        now: datetime | None = None,
     ) -> tuple[list[CandidatePaper], list[str]]:
         active_client = client or self._client
         warnings: list[str] = []
@@ -60,7 +99,9 @@ class DiscoveryEngine:
         intl_sources = [s for s in selected_sources if s.lower() not in cn_names]
         cn_sources = [s for s in selected_sources if s.lower() in cn_names]
 
-        for query in topic.queries:
+        if topic.lookback_days:
+            raw_candidates, warnings = self._daily(topic, active_client, now)
+        for query in ([] if topic.lookback_days else topic.queries):
             q = query.strip()
             if not q:
                 continue

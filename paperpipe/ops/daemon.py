@@ -25,6 +25,7 @@ from paperpipe.core.models import (
 )
 from paperpipe.core.scheduler import CarsiWindowGuard
 from paperpipe.sinks.base import BaseSink
+from paperpipe.sinks.cropcanon_files import CropCanonFileSink
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,7 @@ class DaemonTickReport(BaseModel):
     carsi_deferred: list[str] = Field(default_factory=list)
     deferred_resumed: list[str] = Field(default_factory=list)
     runs: list[dict[str, Any]] = Field(default_factory=list)
+    deliveries: list[dict[str, Any]] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     stats: dict[str, Any] = Field(default_factory=dict)
 
@@ -105,6 +107,7 @@ class PaperPipeDaemon:
         carsi_download_fn: DownloadFn | None = None,
         sinks: list[BaseSink] | None = None,
         service: Any = None,
+        cropcanon: CropCanonFileSink | None = None,
     ) -> None:
         self.db = db
         self.cfg = cfg
@@ -118,6 +121,7 @@ class PaperPipeDaemon:
         self.carsi_download_fn = carsi_download_fn
         self.sinks = list(sinks or [])
         self.service = service
+        self.cropcanon = cropcanon
 
     def _get_last_topic_run(self, topic_slug: str) -> RunRecord | None:
         for run in self.db.list_runs(limit=500):
@@ -151,6 +155,8 @@ class PaperPipeDaemon:
         carsi_open = carsi_status.allowed
 
         topics = self.db.list_topics(enabled_only=True)
+        if self.cropcanon:
+            topics = [topic for topic in topics if topic.slug == self.cropcanon.topic]
         due_topics = [t for t in topics if force_all or self.is_topic_due(t, now=now)]
         due_slugs = [t.slug for t in due_topics]
 
@@ -171,13 +177,31 @@ class PaperPipeDaemon:
                         trigger="daemon",
                         sinks=self.sinks,
                         now=now,
+                        **({"allow_institutional": self.cropcanon.institutional} if self.cropcanon else {}),
                     )
                     executed_topics.append(topic.slug)
                     runs_summary.append(run.model_dump())
+                    if run.status == "failed":
+                        errors.append(f"topic:{topic.slug}: failed")
+                    elif run.summary.get("window_incomplete"):
+                        errors.append(f"topic:{topic.slug}: window incomplete")
                 except (RuntimeError, ValueError, TypeError, KeyError, OSError, httpx.HTTPError) as exc:
                     errors.append(f"topic:{topic.slug}: {exc}")
 
-            if carsi_open and hasattr(self.service, "process_deferred"):
+            if self.cropcanon and topics and not due_topics:
+                try:
+                    resumed = self.service.resume_topic_downloads(
+                        self.cropcanon.topic, limit=eff_limit, now=now,
+                        allow_institutional=self.cropcanon.institutional,
+                    )
+                    for record in resumed:
+                        if record.status == "archived":
+                            deferred_resumed.append(record.canonical_id)
+                        elif record.status == "failed":
+                            errors.append(f"download:{record.canonical_id}:{record.error_code}")
+                except (RuntimeError, ValueError, TypeError, KeyError, OSError, httpx.HTTPError) as exc:
+                    errors.append(f"resume_topic_downloads:{type(exc).__name__}")
+            if carsi_open and hasattr(self.service, "process_deferred") and not self.cropcanon:
                 try:
                     resumed = self.service.process_deferred(limit=eff_limit, sinks=self.sinks, now=now)
                     for item in resumed or []:
@@ -332,7 +356,18 @@ class PaperPipeDaemon:
                         deferred_resumed.append(dp.canonical_id)
                         self._push_sinks(dp.canonical_id)
 
+        deliveries = []
+        if self.cropcanon:
+            # Poll after restarts and in between discovery runs; accepted documents only need GET.
+            try:
+                for item in self.cropcanon.drain(limit=eff_limit, now=int(_to_utc(now).timestamp()) if now else None):
+                    deliveries.append(item.model_dump())
+                    if not item.ok:
+                        errors.append(f"cropcanon:{item.canonical_id}:{item.detail}")
+            except (ValueError, OSError, httpx.HTTPError) as exc:
+                errors.append(f"cropcanon:{type(exc).__name__}")
         return DaemonTickReport(
+            deliveries=deliveries,
             ok=len(errors) == 0,
             timestamp=now.isoformat() if now is not None else utc_now_iso(),
             carsi_window={
@@ -366,7 +401,7 @@ class PaperPipeDaemon:
         for sink in self.sinks:
             try:
                 res = sink.push(paper)
-                if res.ok:
+                if res.ok and res.status in ("synced", "ready"):
                     self.db.mark_synced(canonical_id, sink.name)
             except (RuntimeError, ValueError, TypeError, OSError, httpx.HTTPError) as exc:
                 logger.warning("Sink %s push failed for %s: %s", sink.name, canonical_id, exc)

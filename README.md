@@ -1,5 +1,7 @@
 # PaperPipe-V2
 
+接入 CropCanon 新版文件接口：[发送端配置与验收](docs/records/cropcanon-integration.md) · [给 CropCanon agent 的完整提示词](docs/records/cropcanon-agent-prompt.md)。
+
 **PaperPipe-V2** 是纯 Python 3.11+ 单栈、MIT 合规的全能通用学术文献发现、多渠道下载（合法 OA + 全球联邦 SSO/CARSI + 中文学术全栈 + 147 高校 WebVPN/EZProxy）、分级高保真解析与 RAG 标准化归档引擎。
 
 - **零 Node.js 运行时、零外置 CLI 子进程**：全栈纯 Python 实现（`httpx`、`patchright`、`pymupdf4llm`、`fastapi`、`mcp`、`typer`、`cryptography`）。

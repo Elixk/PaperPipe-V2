@@ -58,7 +58,8 @@ def _retry_delay(value: str, now: int) -> int:
 class CropCanonFileSink(BaseSink):
     """An explicit topic → knowledge-base binding, never a fallback from the legacy API."""
 
-    def __init__(self, cfg: PaperPipeConfig, db: PaperPipeDB, client: httpx.Client | None = None):
+    def __init__(self, cfg: PaperPipeConfig, db: PaperPipeDB, client: httpx.Client | None = None,
+                 *, api_key: str | None = None):
         dst = cfg.sinks
         self.base = dst.cropcanon_base_url.rstrip("/")
         url = urlsplit(self.base)
@@ -70,7 +71,7 @@ class CropCanonFileSink(BaseSink):
         self.kb = dst.cropcanon_kb_id
         if not _ID.fullmatch(self.kb) or not _ID.fullmatch(self.topic):
             raise ValueError("Set CROPCANON_KB_ID and CROPCANON_TOPIC explicitly")
-        self.key = os.environ.get(dst.cropcanon_api_key_env, "").strip()
+        self.key = (os.environ.get(dst.cropcanon_api_key_env, "") if api_key is None else api_key).strip()
         if not self.key or not self.key.isascii() or not self.key.isprintable():
             raise ValueError("Missing or invalid CropCanon API key")
         self.institutional = dst.cropcanon_allow_institutional
@@ -80,21 +81,23 @@ class CropCanonFileSink(BaseSink):
         target = hashlib.sha256(f"{self.base}/{self.kb}".encode()).hexdigest()[:16]
         self.name = f"cropcanon-file:{target}"
 
-    def due(self, *, now: int, limit: int, retry_failed: bool = False) -> list[PaperRecord]:
+    def due(self, *, now: int, limit: int, retry_failed: bool = False,
+            readback_only: bool = False) -> list[PaperRecord]:
         topic = self.db.get_topic(self.topic)
         if topic is None:
             raise ValueError("CROPCANON_TOPIC does not exist in this PaperPipe home")
         if not topic.enabled or limit <= 0:
             return []
         return self.db.delivery_candidates(self.name, self.topic, now=now, limit=limit,
-                                           allow_institutional=self.institutional, retry_failed=retry_failed)
+                                           allow_institutional=self.institutional, retry_failed=retry_failed,
+                                           readback_only=readback_only)
 
     def drain(self, *, limit: int = 10, now: int | None = None, retry_failed: bool = False) -> list[SyncOutcome]:
         results = []
         for paper in self.due(now=int(time.time()) if now is None else now, limit=limit, retry_failed=retry_failed):
             result = self.push(paper, force=retry_failed, now=now)
             results.append(result)
-            if result.detail in {"http_401", "http_403", "http_429", "http_503", "transport_error"}:
+            if result.detail in {"http_401", "http_403", "http_429", "http_503", "transport_error", "daily_limit"}:
                 break
         return results
 
@@ -130,6 +133,10 @@ class CropCanonFileSink(BaseSink):
         delay = min(3600, 30 * 2 ** min(7, rec.failures - 1))
         rec.retry_at = now + max(delay, _retry_delay(retry_after, now))
 
+    def _admit_upload(self, paper: PaperRecord, raw: bytes, rec: SyncRecord) -> bool:
+        """Last gate before a file POST. Readback GETs never pass through it."""
+        return True
+
     def _exchange(self, paper: PaperRecord, rec: SyncRecord, now: int) -> None:
         headers = {"X-API-Key": self.key, "Accept": "application/json"}
         poll = bool(rec.remote_document_id)
@@ -154,6 +161,8 @@ class CropCanonFileSink(BaseSink):
                     raise ValueError("Invalid or changed PDF")
                 filename = f"paper-{paper.sha256[:16]}.pdf"
                 url = f"{self.base}/api/v1/knowledge-bases/{self.kb}/knowledge/file"
+                if not self._admit_upload(paper, raw, rec):
+                    return
                 response = client.post(url, headers=headers, follow_redirects=False,
                                        data={"metadata": _metadata(paper), "channel": "api",
                                              "fileName": _display_name(paper)},

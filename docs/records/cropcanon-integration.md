@@ -37,7 +37,16 @@
 
 检查两个服务：`launchctl print gui/$(id -u)/local.paperpipe.v2`、`launchctl print gui/$(id -u)/local.paperpipe.cropcanon`。服务依赖 macOS 用户已登录、机器唤醒及网络可用。配置和运行日志位于 `~/.config/paperpipe-v2/`，不要把内容复制进项目或提交。按组件停用时使用 `launchctl bootout gui/$(id -u)/<服务标签>`；重新加载对应的 `~/Library/LaunchAgents/<服务标签>.plist` 前先确认端口空闲。还原代码前保留当前 SQLite 一致性快照，不用旧快照覆盖后续新增数据。
 
-上述两个服务均不运行 `daemon`。P0-3 只给独立发送进程提供正式库凭据，小批量验收通过并取得 P0-4 授权后才能启动循环。
+上述两个服务均不运行 `daemon`。P0-3 只给独立发送进程提供正式库凭据。P0-4 使用下列专用入口，不复用验收订阅。
+
+### P0-4：甘蔗公开正文每日发送
+
+仅在 mac2 的登录会话运行一个 `local.paperpipe.cane-daily` 用户任务。启动时及每 300 秒执行一次 `python -IB -m paperpipe.ops.cane_daily`，进程退出后由 launchd 等待下轮。非阻塞文件锁排除手动触发与正在运行的任务重叠。不要再运行通用 `daemon --loop`、第二个定时器或手动的 `cropcanon-sync` 来处理这份订阅。
+
+- 独立目录 `~/.config/paperpipe-v2/cane-daily/`（0700），专用 `binding.json`（0600）只由发送进程读取，不写入工作台、启动参数或全局环境。通过已有回环隧道访问固定的「甘蔗论文」，逐轮校验库 ID 和名称。启动前确认凭据仅绑定该库，只有 `ingest`、`retrieve`；密钥轮换不得重建状态库。
+- `cane-daily` 每个北京时间自然日首次轮询执行 7 日窗口检索。OpenAlex 与 Crossref 分页合并，按甘蔗题名和公开获取标记筛选，排除接收端初始 DOI 清单。每轮最多下载 3 篇，不允许机构渠道，不调用远端解析或模型。仅发送专用订阅中带公开证据、来源为 `oa:` 且文件摘要与归档一致的正文；前两页须匹配题名和已知 DOI。单页、单独补充材料、已知文件指纹或无法核对身份的文件留在本地，不发出。严格核对可能漏掉没有印刷 DOI 的合法正文。
+- 计量单位为一次文件 POST。发送前用 SQLite `BEGIN IMMEDIATE` 对当日额度做条件更新，并在同一事务记录预留。每日上限 20，首次接入把当天已经写入的 PaperPipe 文档计入 `carried`。超时、冲突、进程崩溃后均不退回已预留额度；再次 POST 消耗新额度。状态 GET 不占额度，到限后仍执行。日期按 UTC+8 在预留时计算，重启、重复轮询和更换凭据均不刷新额度。严禁删除或重建 `data/paperpipe.db`；该文件含 `cane_binding`、`cane_budget`、`cane_posts` 和交付回执，缺失即停止。
+- 监控专用任务的 `usage`（日期、历史量、已预留次数、剩余量）、`results`（当轮结果）、`states`（累计回执状态）及 `incomplete`（检索缺页）。`ready` 只代表解析启用、无风险标记。恢复旧快照前需与接收端核对当天累计量和在途请求，避免回退额度。暂停时卸载此任务，不停止工作台或共享隧道。
 
 ## 接收方先提供什么
 
@@ -73,7 +82,7 @@ paperpipe cropcanon-sync --limit 3
 
 ## 日常运行
 
-单次验证通过并获得上线授权后，在 mac2 登录用户的桌面会话中运行 `paperpipe daemon --cropcanon --loop --limit 10`。不要并行启动另一个处理同一订阅的采集进程。没有 `--cropcanon` 时，原 daemon 不自动发送文件。启动 `paperpipe serve` 只提供工作台，不能代替定时采集。
+下述通用守护命令仅适用于没有每日硬上限的其他订阅：`paperpipe daemon --cropcanon --loop --limit 10`。不要用它替代上面的甘蔗专用任务。没有 `--cropcanon` 时，原 daemon 不自动发送文件。启动 `paperpipe serve` 只提供工作台，不能代替定时采集。
 
 - 新订阅默认每 24 小时发现一次，按北京时间含当天向前 7 天。每 300 秒检查一次，每轮继续处理已排队的下载、已开放服务时段的待获取正文及到期回执。暂停该订阅可阻止新的自动任务，已发出的请求不会撤回。
 - 只在启用 `--lookback-days` 时，OpenAlex 按标题和摘要查文章、综述并排除已标记撤稿；Crossref 用书目关键词查期刊文章。各来源分开分页，每个词每个源最多取每页条数乘以页数上限；日期不确定的记录不冒充当日发表。页数不足或来源失败会报窗口不完整，保留已成功的页。下个发现周期滚动补查；长时间离线需单独补查旧日期。接入细节见 [OpenAlex](https://help.openalex.org/api/searching/) 和 [Crossref](https://www.crossref.org/documentation/retrieve-metadata/rest-api/tips-for-using-the-crossref-rest-api/)。

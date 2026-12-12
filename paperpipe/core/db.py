@@ -962,6 +962,7 @@ class PaperPipeDB:
 
     def delivery_candidates(
         self, sink: str, topic: str, *, now: int, limit: int, allow_institutional: bool, retry_failed: bool,
+        readback_only: bool = False,
     ) -> list[PaperRecord]:
         """Archived files form the durable queue, including archives made before a crash."""
         with self._connect() as conn:
@@ -969,6 +970,7 @@ class PaperPipeDB:
                 """SELECT p.* FROM papers p LEFT JOIN sync_records s
                    ON s.canonical_id=p.canonical_id AND s.sink_name=?
                    WHERE p.topic_slug=? AND p.status='archived'
+                     AND (NOT ? OR (s.remote_document_id<>'' AND s.content_sha256=p.sha256))
                      AND (p.download_channel GLOB 'oa:*' OR (? AND (
                           p.download_channel GLOB 'carsi:*' OR p.download_channel GLOB 'webvpn:*'
                           OR p.download_channel GLOB 'ezproxy:*')))
@@ -978,9 +980,10 @@ class PaperPipeDB:
                      AND (s.canonical_id IS NULL OR s.content_sha256<>p.sha256
                           OR (s.status IN ('pending','parsing') AND s.retry_at<=?)
                           OR (? AND s.status IN ('failed','quarantined')))
-                   ORDER BY CASE WHEN s.retry_at>0 THEN s.retry_at ELSE strftime('%s',p.created_at)+0 END,
+                   ORDER BY CASE WHEN s.remote_document_id<>'' AND s.content_sha256=p.sha256 THEN 0 ELSE 1 END,
+                            CASE WHEN s.retry_at>0 THEN s.retry_at ELSE strftime('%s',p.created_at)+0 END,
                             p.canonical_id LIMIT ?""",
-                (sink, topic, allow_institutional, sink, now, now, retry_failed, limit),
+                (sink, topic, readback_only, allow_institutional, sink, now, now, retry_failed, limit),
             ).fetchall()
         return [self._row_to_paper(row) for row in rows]
 

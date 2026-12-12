@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import time
 
 import httpx
 
@@ -59,10 +60,17 @@ class DiscoveryEngine:
             source = self.intl_registry.get(name)
             if not isinstance(source, (OpenAlexSource, CrossrefSource)):
                 raise ValueError(f"Unsupported daily source: {name}")
+            next_request = 0.0
             try:
                 for query in dict.fromkeys(q.strip() for q in topic.queries if q.strip()):
                     seen = 0
                     for page in range(1, topic.max_pages + 1):
+                        if isinstance(source, CrossrefSource) and client is None:
+                            # Public filtered queries share one request/second across queries and pages.
+                            delay = next_request - time.monotonic()
+                            if delay > 0:
+                                time.sleep(delay)
+                            next_request = time.monotonic() + 1.1
                         batch, count, total = source.publication_page(
                             query, start, end, page, topic.max_per_query, client)
                         papers.extend(p for p in batch if start <= p.published_date <= end)

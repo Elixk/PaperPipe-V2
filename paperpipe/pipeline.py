@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import re
 import uuid
 from datetime import UTC, datetime
@@ -226,6 +227,8 @@ class PaperPipeService:
         sinks: list[BaseSink] | None = None,
         allow_institutional: bool = True,
         now: datetime | None = None,
+        candidate_filter: Callable[[CandidatePaper], bool] | None = None,
+        screening_tags: list[str] | None = None,
     ) -> RunRecord:
         topic = self.db.get_topic(topic_slug)
         if not topic:
@@ -248,6 +251,8 @@ class PaperPipeService:
                                       if topic.lookback_days else self.discovery.discover_topic(topic))
             warnings.extend(disc_warns)
             run.discovered_count = len(candidates)
+            if candidate_filter is not None:
+                candidates = [p for p in candidates if candidate_filter(p)]
             requires_rank = False
             if re.fullmatch(r"research-[a-f0-9]{32}", topic.slug):
                 from .workbench import Workbench
@@ -293,7 +298,7 @@ class PaperPipeService:
                             score=topic.min_score,
                             keep=True,
                             reason="screening_skipped",
-                            tags=[],
+                            tags=screening_tags or [],
                         )
                         refreshed = self.db.get_paper(rec.canonical_id)
                         if refreshed:

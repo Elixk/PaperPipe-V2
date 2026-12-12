@@ -159,6 +159,46 @@ class CaneSink(CropCanonFileSink):
         return False
 
 
+class ReceiverTransport(httpx.BaseTransport):
+    """The pinned relay may hold an EOF-delimited JSON response open until idle timeout."""
+
+    def __init__(self, inner: httpx.BaseTransport | None = None):
+        self.inner = inner or httpx.HTTPTransport(trust_env=False, retries=0)
+
+    def close(self) -> None:
+        self.inner.close()
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if (request.url.scheme, request.url.host, request.url.port) != ("http", "127.0.0.1", 29522):
+            raise ValueError("Not the dedicated receiver")
+        response = self.inner.handle_request(request)
+        h = response.headers
+        if ("content-length" in h or "transfer-encoding" in h or h.get("connection", "").lower() != "close"
+                or h.get("content-encoding", "identity").lower() != "identity"
+                or h.get("content-type", "").split(";")[0].strip().lower() != "application/json"):
+            return response
+
+        # These endpoints return one JSON object. Do not wait for the relay to close
+        # after receiving the complete object. Receipt and KB checks still apply.
+        body = bytearray()
+        try:
+            for block in response.iter_raw():
+                body.extend(block)
+                if len(body) > 2 * 1024 * 1024:
+                    raise httpx.RemoteProtocolError("Oversized CropCanon response")
+                if not body.rstrip().endswith(b"}"):
+                    continue
+                try:
+                    obj = json.loads(body)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(obj, dict):
+                    return httpx.Response(response.status_code, headers=h, content=bytes(body))
+            raise httpx.RemoteProtocolError("Incomplete CropCanon response")
+        finally:
+            response.close()
+
+
 def poll(svc: PaperPipeService, sink: CaneSink) -> dict:
     topic = svc.db.get_topic(TOPIC)
     if not topic or not topic.enabled:
@@ -223,7 +263,7 @@ def main() -> None:
         cfg.remote_parser.enabled = False
         cfg.remote_parser.route_policy = "local_only"
         svc = PaperPipeService(cfg)
-        with httpx.Client(timeout=45, trust_env=False, follow_redirects=False) as client:
+        with httpx.Client(transport=ReceiverTransport(), timeout=45, trust_env=False, follow_redirects=False) as client:
             status = poll(svc, CaneSink(svc, binding["key"], client))
         print(json.dumps({"stamp": local_time().isoformat(), **status}), flush=True)
 

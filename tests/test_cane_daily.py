@@ -170,3 +170,43 @@ def test_daily_oa_pipeline_uses_only_target_and_no_institutional_fallback(state,
         assert [m for m, _ in calls].count("POST") == 1
         assert not svc.db.list_auth_tasks()
         assert len(svc.db.list_papers()) == 1
+
+
+def test_receiver_ends_on_complete_json_not_on_first_brace_or_idle_timeout():
+    closed = []
+
+    class SlowClose(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'{"success":true,"data":{"id":"doc"}'
+            yield b'}'
+            raise httpx.ReadTimeout("peer did not close")
+
+        def close(self):
+            closed.append(True)
+
+    def respond(req):
+        return httpx.Response(200, stream=SlowClose(), headers={
+            "Content-Type": "application/json; charset=utf-8", "Connection": "close",
+        })
+
+    transport = cane.ReceiverTransport(httpx.MockTransport(respond))
+    with httpx.Client(transport=transport) as client:
+        assert client.get(cane.ORIGIN + "/api/v1/knowledge/doc").json()["data"]["id"] == "doc"
+        assert closed == [True]
+        with pytest.raises(ValueError):
+            client.get("https://unrelated.example/")
+
+
+def test_partial_json_cannot_confirm_receipt():
+    class Truncated(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'{"success":true,"data":{"id":"doc"}'
+
+    def respond(req):
+        return httpx.Response(200, stream=Truncated(), headers={
+            "Content-Type": "application/json", "Connection": "close",
+        })
+
+    with httpx.Client(transport=cane.ReceiverTransport(httpx.MockTransport(respond))) as client:
+        with pytest.raises(httpx.RemoteProtocolError):
+            client.get(cane.ORIGIN + "/api/v1/knowledge/doc")

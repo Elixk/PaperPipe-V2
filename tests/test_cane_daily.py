@@ -172,6 +172,27 @@ def test_daily_oa_pipeline_uses_only_target_and_no_institutional_fallback(state,
         assert len(svc.db.list_papers()) == 1
 
 
+def test_collection_only_no_binding_or_receiver_keeps_ledger(state, monkeypatch):
+    svc, _ = state
+    paper = archive(svc, 1)
+    budget = cane.DailyBudget(svc.db, "kb")
+    assert budget.reserve(paper)
+    from paperpipe.core.models import SyncRecord
+    svc.db.upsert_sync_record(SyncRecord(canonical_id=paper.canonical_id, sink_name="existing",
+                                         remote_document_id="accepted", status="parsing"))
+    before = budget.usage(), svc.db.list_sync_records()
+    monkeypatch.setattr(svc.discovery, "discover_topic", lambda *a, **k: ([candidate(2)], []))
+    def public(req):
+        assert req.url.host == "journal.example"
+        return httpx.Response(200, content=document(candidate(2)))
+    with httpx.Client(transport=httpx.MockTransport(public)) as client:
+        svc.router._client = client
+        first = cane.poll(svc, None)
+        assert first["delivery_paused"] and first["downloaded"] == 1
+        assert cane.poll(PaperPipeService(svc.cfg), None)["delivery_paused"]
+    assert (budget.usage(), svc.db.list_sync_records()) == before
+
+
 def test_receiver_ends_on_complete_json_not_on_first_brace_or_idle_timeout():
     closed = []
 

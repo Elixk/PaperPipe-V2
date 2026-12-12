@@ -199,24 +199,31 @@ class ReceiverTransport(httpx.BaseTransport):
             response.close()
 
 
-def poll(svc: PaperPipeService, sink: CaneSink) -> dict:
+def poll(svc: PaperPipeService, sink: CaneSink | None) -> dict:
     topic = svc.db.get_topic(TOPIC)
     if not topic or not topic.enabled:
         return {"paused": True}
     if (topic.sources != subscription().sources or topic.queries != QUERIES or topic.rss_urls
             or topic.lookback_days != 7):
         raise ValueError("Unapproved subscription")
-    sink.verify_receiver()
+    if sink is None:
+        # Local collection must not need a working receiver or its credentials.
+        with svc.db._connect() as db:
+            (binding,) = db.execute("SELECT kb FROM cane_binding").fetchall()
+        budget = DailyBudget(svc.db, binding[0])
+    else:
+        sink.verify_receiver()
+        budget = sink.budget
     status = {}
     now = local_time()
     last = next((r for r in svc.db.list_runs(limit=10) if r.topic_slug == TOPIC), None)
     today = now.date()
-    remaining = sink.budget.usage()["remaining"]
+    remaining = budget.usage()["remaining"]
     # Discovery is daily. Existing queues and acknowledgements survive job exits.
-    batch = min(3, remaining)
+    batch = 3 if sink is None else min(3, remaining)
     if not last or datetime.fromisoformat(last.started_at).astimezone(BEIJING).date() < today:
         run = svc.run_topic(TOPIC, limit=batch, allow_institutional=False, now=now,
-                            trigger="daemon", skip_screening=True, candidate_filter=sink.budget.accepts,
+                            trigger="daemon", skip_screening=True, candidate_filter=budget.accepts,
                             screening_tags=["cane_oa_verified"])
         status.update(found=run.discovered_count, eligible=run.screened_pass_count,
                       downloaded=run.downloaded_count, download_failed=run.failed_count,
@@ -225,6 +232,8 @@ def poll(svc: PaperPipeService, sink: CaneSink) -> dict:
         resumed = svc.resume_topic_downloads(TOPIC, limit=batch, now=now, allow_institutional=False)
         status.update(downloaded=sum(r.status == "archived" for r in resumed),
                       download_failed=sum(r.status == "failed" for r in resumed))
+    if sink is None:
+        return dict(status, delivery_paused=True, usage=budget.usage())
     results = sink.drain(limit=CAP)
     status.update(usage=sink.budget.usage(), results=dict(Counter(r.detail for r in results)),
                   states=dict(Counter(r.status for r in svc.db.list_sync_records(sink_name=sink.name))))
@@ -253,18 +262,21 @@ def main() -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        binding = private_binding(root / "binding.json")
         cfg = load_config(root)
         if (cfg.db_path.resolve() != root / "data/paperpipe.db" or not cfg.db_path.is_file()
                 or cfg.library_dir.resolve() != root / "data/library" or cfg.sinks.cropcanon_allow_institutional):
             raise ValueError("Missing or incorrect dedicated state")
         cfg.sinks.cropcanon_base_url, cfg.sinks.cropcanon_topic = ORIGIN, TOPIC
-        cfg.sinks.cropcanon_kb_id = binding["kb"]
         cfg.remote_parser.enabled = False
         cfg.remote_parser.route_policy = "local_only"
         svc = PaperPipeService(cfg)
-        with httpx.Client(transport=ReceiverTransport(), timeout=45, trust_env=False, follow_redirects=False) as client:
-            status = poll(svc, CaneSink(svc, binding["key"], client))
+        if os.path.lexists(root / "send.paused"):
+            status = poll(svc, None)
+        else:
+            binding = private_binding(root / "binding.json")
+            cfg.sinks.cropcanon_kb_id = binding["kb"]
+            with httpx.Client(transport=ReceiverTransport(), timeout=45, trust_env=False, follow_redirects=False) as client:
+                status = poll(svc, CaneSink(svc, binding["key"], client))
         print(json.dumps({"stamp": local_time().isoformat(), **status}), flush=True)
 
 

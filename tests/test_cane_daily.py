@@ -19,6 +19,55 @@ def candidate(n):
                           extra={"is_oa": True}, oa_url=f"https://journal.example/{n}.pdf")
 
 
+@pytest.mark.parametrize("case,expected", [
+    ("valid", "ok"), ("wrong_body", "body_mismatch"), ("closed", "not_open"),
+    ("redirect", "http_302"), ("missing", "no_pdf"), ("wrong_doi", "wrong_work"),
+    ("timeout", "ReadTimeout"), ("challenge", "html_or_login_page"),
+])
+def test_content_after_public_failure(state, monkeypatch, case, expected):
+    from paperpipe.download.oa.racing import OARaceResult
+    svc, _ = state
+    item = candidate(4)
+    rec, _ = svc.db.upsert_candidate(item, cane.TOPIC)
+    svc.db.update_screening(rec.canonical_id, score=1, keep=True, reason="oa", tags=["cane_oa_verified"])
+    rec = svc.db.get_paper(rec.canonical_id)
+    monkeypatch.setattr(svc.router.oa_engine, "download", lambda *a, **kw: OARaceResult(False))
+    monkeypatch.setattr(cane.OpenAlexSource, "resolve_api_key", lambda self: "test-only")
+    requests = []
+
+    def serve(req):
+        requests.append(req.url.host)
+        if req.url.host == "journal.example":
+            assert "Authorization" not in req.headers
+            return httpx.Response(403)
+        assert req.headers["Authorization"] == "Bearer test-only" and not req.url.query
+        if req.url.host == "api.openalex.org":
+            return httpx.Response(200, json={
+                "id": "https://openalex.org/W123", "doi": candidate(7).doi if case == "wrong_doi" else item.doi,
+                "open_access": {"is_oa": case != "closed"}, "has_content": {"pdf": case != "missing"},
+            })
+        assert str(req.url) == "https://content.openalex.org/works/W123.pdf"
+        if case == "timeout":
+            raise httpx.ReadTimeout("test-only")
+        if case == "redirect":
+            return httpx.Response(302, headers={"Location": "https://other.example/"})
+        if case == "challenge":
+            return httpx.Response(200, content=b"<html>challenge</html>")
+        return httpx.Response(200, content=document(candidate(7) if case == "wrong_body" else item))
+
+    with httpx.Client(transport=httpx.MockTransport(serve), follow_redirects=True) as client:
+        svc.router.openalex_content = lambda p, dest: cane.openalex_content(p, dest, client=client)
+        out = svc.router.download(rec, client=client, allow_institutional=False)
+    assert out.success == (case == "valid")
+    if out.success:
+        assert out.channel == "oa:openalex_content"
+    else:
+        assert out.error_code == "oa_not_available"
+        assert out.error_detail == "direct=http_403; openalex_content=" + expected
+    assert requests == ["journal.example", "api.openalex.org"] + (
+        [] if case in ("closed", "missing", "wrong_doi") else ["content.openalex.org"])
+
+
 def document(item):
     with pymupdf.open() as doc:
         for _ in range(2):

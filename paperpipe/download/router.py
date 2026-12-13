@@ -6,7 +6,7 @@ import logging
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import urljoin
 
 import httpx
@@ -58,6 +58,7 @@ class DownloadRouter:
         self.cfg = cfg
         self.db = db
         self._client = client
+        self.openalex_content: Callable[[PaperRecord, Path], str] | None = None
         self.window_guard = CarsiWindowGuard(cfg.institution.carsi_window)
         self.lock = ExclusiveAuthChannelLock(cfg.auth_channel_lock_path)
         self.browser_pool = IsolatedBrowserPool(
@@ -408,11 +409,22 @@ class DownloadRouter:
                 )
 
             if not allow_institutional:
+                detail = "OA unavailable and institutional channels disabled"
+                if self.openalex_content is not None:
+                    # Only persist the failure class, never raw exception messages or signed URLs.
+                    direct = reason.split(":", 2) if paper.oa_url else ["no_url"]
+                    state = direct[1] if direct[0] == "request_error" and len(direct) > 1 else direct[0]
+                    result = self.openalex_content(paper, dest_pdf)
+                    attempts.append({"tier": "openalex_content", "ok": result == "ok", "detail": result})
+                    if result == "ok" and is_valid_pdf_file(dest_pdf):
+                        return DownloadOutcome(success=True, status="archived", channel="oa:openalex_content",
+                                               pdf_path=str(dest_pdf), attempts=attempts)
+                    detail = f"direct={state}; openalex_content={result}"
                 return DownloadOutcome(
                     success=False,
                     status="failed",
                     error_code="oa_not_available",
-                    error_detail="OA unavailable and institutional channels disabled",
+                    error_detail=detail,
                     attempts=attempts,
                 )
 

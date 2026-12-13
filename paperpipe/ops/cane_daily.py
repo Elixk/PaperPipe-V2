@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import unicodedata
+from urllib.parse import quote
 
 import httpx
 import pymupdf
@@ -17,6 +19,8 @@ import pymupdf
 from paperpipe.core.config import load_config
 from paperpipe.core.db import PaperPipeDB
 from paperpipe.core.models import CandidatePaper, PaperRecord, SyncRecord, TopicCreate, canonicalize_doi
+from paperpipe.discovery.international.sources import OpenAlexSource
+from paperpipe.download.oa.pdf_guard import check_pdf_bytes, write_validated_pdf
 from paperpipe.download.publishers.browser_capture import is_supplementary_pdf_bytes
 from paperpipe.pipeline import PaperPipeService
 from paperpipe.sinks.cropcanon_files import CropCanonFileSink
@@ -61,6 +65,51 @@ def matches_body(paper: PaperRecord, raw: bytes) -> bool:
     doi = canonicalize_doi(paper.doi)
     return (len(normalized) >= 300 and len(title) >= 8 and title in normalized
             and (not doi or doi in re.sub(r"\s+", "", first.casefold())))
+
+
+def openalex_content(paper: PaperRecord, dest: Path, *, client: httpx.Client | None = None) -> str:
+    """Metered last resort for the dedicated sender. Never share publisher or receiver credentials."""
+    doi = canonicalize_doi(paper.doi)
+    if paper.topic_slug != TOPIC or "cane_oa_verified" not in paper.tags or not doi:
+        return "ineligible"
+    try:
+        source = OpenAlexSource()
+        key = source.resolve_api_key()
+        if not key:
+            return "no_key"
+        headers = {"Authorization": f"Bearer {key}"}
+        with (nullcontext(client) if client is not None else httpx.Client(timeout=35)) as h:
+            response = h.get(f"{source.base_url}/https://doi.org/{quote(doi, safe='/')}",
+                             headers=headers, follow_redirects=False)
+            if response.status_code != 200:
+                return f"metadata_http_{response.status_code}"
+            work = response.json()
+            match = re.fullmatch(r"https://openalex\.org/(W[0-9]+)", work.get("id") or "")
+            if not match or canonicalize_doi(work.get("doi") or "") != doi or work.get("is_retracted"):
+                return "wrong_work"
+            if (work.get("open_access") or {}).get("is_oa") is not True:
+                return "not_open"
+            if (work.get("has_content") or {}).get("pdf") is not True:
+                return "no_pdf"
+            url = f"https://content.openalex.org/works/{match[1]}.pdf"
+            with h.stream("GET", url, headers=headers, follow_redirects=False) as pdf:
+                if pdf.status_code != 200:
+                    return f"http_{pdf.status_code}"
+                buf = bytearray()
+                for chunk in pdf.iter_bytes():
+                    if len(buf) + len(chunk) > 100 * 1024 * 1024:
+                        return "too_large"
+                    buf.extend(chunk)
+        raw = bytes(buf)
+        check = check_pdf_bytes(raw)
+        if not check.valid:
+            return check.reason
+        if not matches_body(paper, raw):
+            return "body_mismatch"
+        saved = write_validated_pdf(raw, dest)
+        return "ok" if saved.valid else "write_failed"
+    except (httpx.HTTPError, OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+        return type(exc).__name__
 
 
 class DailyBudget:
@@ -270,6 +319,7 @@ def main() -> None:
         cfg.remote_parser.enabled = False
         cfg.remote_parser.route_policy = "local_only"
         svc = PaperPipeService(cfg)
+        svc.router.openalex_content = openalex_content
         if os.path.lexists(root / "send.paused"):
             status = poll(svc, None)
         else:

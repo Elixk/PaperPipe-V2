@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import stat
 import unicodedata
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 import pymupdf
@@ -52,19 +52,73 @@ def _text(value: str) -> str:
     return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", value).casefold())
 
 
-def matches_body(paper: PaperRecord, raw: bytes) -> bool:
+def body_status(paper: PaperRecord, raw: bytes) -> str:
     """Prefer a missed paper to admitting an unrelated PDF or a separate supplement."""
     if not _CANE.search(paper.title) or is_supplementary_pdf_bytes(raw):
-        return False
+        return "body_mismatch"
     with pymupdf.open(stream=raw, filetype="pdf") as doc:
         if len(doc) < 2:
-            return False
-        first = " ".join(doc[i].get_text() for i in range(2))
+            return "body_mismatch"
+        cover = doc[0].get_text()
+        first = cover + "\n" + doc[1].get_text()
+    if re.search(r"(?im)^\s*(?:this (?:is a |article is a )?|author['’]?s? )?"
+                 r"(?:pre[- ]?print|accepted manuscript|submitted manuscript)\b"
+                 r"|\b10\.22541/au\.", cover):
+        return "nonfinal_version"
     normalized = _text(first)
     title = _text(paper.title)
     doi = canonicalize_doi(paper.doi)
-    return (len(normalized) >= 300 and len(title) >= 8 and title in normalized
-            and (not doi or doi in re.sub(r"\s+", "", first.casefold())))
+    if len(normalized) < 300 or len(title) < 8 or title not in normalized:
+        return "body_mismatch"
+    if doi:
+        # Keep line-wrapped DOIs, but never accept a prefix of a different identifier.
+        pattern = r"(?<![\w.])" + r"\s*".join(map(re.escape, doi)) + r"(?![\w/-]|\.\w)"
+        if not re.search(pattern, first.casefold()):
+            return "body_mismatch"
+    return "ok"
+
+
+def matches_body(paper: PaperRecord, raw: bytes) -> bool:
+    return body_status(paper, raw) == "ok"
+
+
+def _repository_pdfs(locations: list[dict]) -> list[str]:
+    """Only published repository copies on known public hosts, never arbitrary redirects."""
+    urls = []
+    for loc in locations:
+        if loc.get("version") != "publishedVersion" or (loc.get("source") or {}).get("type") != "repository":
+            continue
+        url = loc.get("pdf_url") or ""
+        if not url:
+            pmc = re.fullmatch(r"https://pmc\.ncbi\.nlm\.nih\.gov/articles/(PMC\d+)/?",
+                               loc.get("landing_page_url") or "")
+            if pmc:
+                url = f"https://pmc.ncbi.nlm.nih.gov/articles/{pmc[1]}/pdf/"
+        parts = urlsplit(url)
+        if (parts.scheme == "https" and parts.netloc in
+                {"pmc.ncbi.nlm.nih.gov", "hal.science", "zenodo.org", "agritrop.cirad.fr"}
+                and not parts.query and not parts.fragment and url not in urls):
+            urls.append(url)
+    return urls[:3]
+
+
+def _fetch_body(h, url, headers, paper, dest):
+    with h.stream("GET", url, headers=headers, follow_redirects=False) as pdf:
+        if pdf.status_code != 200:
+            return f"http_{pdf.status_code}"
+        buf = bytearray()
+        for chunk in pdf.iter_bytes():
+            if len(buf) + len(chunk) > 100 * 1024 * 1024:
+                return "too_large"
+            buf.extend(chunk)
+    raw = bytes(buf)
+    check = check_pdf_bytes(raw)
+    if not check.valid:
+        return check.reason
+    status = body_status(paper, raw)
+    if status != "ok":
+        return status
+    return "ok" if write_validated_pdf(raw, dest).valid else "write_failed"
 
 
 def openalex_content(paper: PaperRecord, dest: Path, *, client: httpx.Client | None = None) -> str:
@@ -89,25 +143,25 @@ def openalex_content(paper: PaperRecord, dest: Path, *, client: httpx.Client | N
                 return "wrong_work"
             if (work.get("open_access") or {}).get("is_oa") is not True:
                 return "not_open"
+            locations = [loc for loc in work.get("locations") or []
+                         if isinstance(loc, dict) and loc.get("is_oa") is True]
+            versions = {loc.get("version") for loc in locations}
+            if versions == {"submittedVersion"}:
+                return "submitted_only"
+            if versions == {"acceptedVersion"}:
+                return "accepted_only"
+            last = "no_pdf"
+            for archive in _repository_pdfs(locations):
+                try:
+                    last = _fetch_body(h, archive, {}, paper, dest)
+                except httpx.HTTPError as exc:
+                    last = type(exc).__name__
+                if last == "ok":
+                    return "repository_ok"
             if (work.get("has_content") or {}).get("pdf") is not True:
-                return "no_pdf"
+                return last
             url = f"https://content.openalex.org/works/{match[1]}.pdf"
-            with h.stream("GET", url, headers=headers, follow_redirects=False) as pdf:
-                if pdf.status_code != 200:
-                    return f"http_{pdf.status_code}"
-                buf = bytearray()
-                for chunk in pdf.iter_bytes():
-                    if len(buf) + len(chunk) > 100 * 1024 * 1024:
-                        return "too_large"
-                    buf.extend(chunk)
-        raw = bytes(buf)
-        check = check_pdf_bytes(raw)
-        if not check.valid:
-            return check.reason
-        if not matches_body(paper, raw):
-            return "body_mismatch"
-        saved = write_validated_pdf(raw, dest)
-        return "ok" if saved.valid else "write_failed"
+            return _fetch_body(h, url, headers, paper, dest)
     except (httpx.HTTPError, OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
         return type(exc).__name__
 
@@ -320,6 +374,7 @@ def main() -> None:
         cfg.remote_parser.route_policy = "local_only"
         svc = PaperPipeService(cfg)
         svc.router.openalex_content = openalex_content
+        svc.router.public_body_status = body_status
         if os.path.lexists(root / "send.paused"):
             status = poll(svc, None)
         else:

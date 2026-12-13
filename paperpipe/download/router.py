@@ -59,6 +59,7 @@ class DownloadRouter:
         self.db = db
         self._client = client
         self.openalex_content: Callable[[PaperRecord, Path], str] | None = None
+        self.public_body_status: Callable[[PaperRecord, bytes], str] | None = None
         self.window_guard = CarsiWindowGuard(cfg.institution.carsi_window)
         self.lock = ExclusiveAuthChannelLock(cfg.auth_channel_lock_path)
         self.browser_pool = IsolatedBrowserPool(
@@ -369,8 +370,12 @@ class DownloadRouter:
 
         try:
             # Tier 1: Direct oa_url fast lane
+            validate = self.public_body_status if not allow_institutional else None
             if paper.oa_url:
                 ok, reason = self._download_direct_pdf(paper.oa_url, dest_pdf, client=active_client)
+                if ok and validate:
+                    reason = validate(paper, dest_pdf.read_bytes())
+                    ok = reason == "ok"
                 attempts.append({"tier": "oa_url", "ok": ok, "url": paper.oa_url, "detail": reason})
                 if ok:
                     return DownloadOutcome(
@@ -399,7 +404,12 @@ class DownloadRouter:
                     "detail": oa_res.error_detail or "ok",
                 }
             )
-            if oa_res.success and oa_res.pdf_path and is_valid_pdf_file(Path(oa_res.pdf_path)):
+            usable = oa_res.success and oa_res.pdf_path and is_valid_pdf_file(Path(oa_res.pdf_path))
+            if usable and validate:
+                verdict = validate(paper, Path(oa_res.pdf_path).read_bytes())
+                usable = verdict == "ok"
+                attempts[-1].update(ok=usable, detail=verdict)
+            if usable:
                 return DownloadOutcome(
                     success=True,
                     status="archived",
@@ -415,9 +425,11 @@ class DownloadRouter:
                     direct = reason.split(":", 2) if paper.oa_url else ["no_url"]
                     state = direct[1] if direct[0] == "request_error" and len(direct) > 1 else direct[0]
                     result = self.openalex_content(paper, dest_pdf)
-                    attempts.append({"tier": "openalex_content", "ok": result == "ok", "detail": result})
-                    if result == "ok" and is_valid_pdf_file(dest_pdf):
-                        return DownloadOutcome(success=True, status="archived", channel="oa:openalex_content",
+                    valid = result in ("ok", "repository_ok") and is_valid_pdf_file(dest_pdf)
+                    attempts.append({"tier": "openalex_content", "ok": valid, "detail": result})
+                    if valid:
+                        channel = "oa:repository" if result == "repository_ok" else "oa:openalex_content"
+                        return DownloadOutcome(success=True, status="archived", channel=channel,
                                                pdf_path=str(dest_pdf), attempts=attempts)
                     detail = f"direct={state}; openalex_content={result}"
                 return DownloadOutcome(

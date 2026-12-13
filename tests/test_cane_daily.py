@@ -79,6 +79,78 @@ def document(item):
         return doc.tobytes()
 
 
+def test_version_guard_rejects_even_when_publication_is_cited():
+    item = candidate(4)
+    assert cane.matches_body(item, document(item))
+    for marker in ("Preprint", "This is a preprint", "Author accepted manuscript"):
+        with pymupdf.open(stream=document(item), filetype="pdf") as pdf:
+            pdf[0].insert_text((20, 60), marker)
+            raw = pdf.tobytes()
+        assert not cane.matches_body(item, raw)
+    assert not cane.matches_body(item, document(candidate(40).model_copy(update={"title": item.title})))
+
+
+def test_preprint_cannot_end_the_search_before_repository(state, monkeypatch):
+    from paperpipe.download.oa.racing import OARaceResult
+    svc, _ = state
+    item = candidate(4)
+    rec, _ = svc.db.upsert_candidate(item, cane.TOPIC)
+    with pymupdf.open(stream=document(item), filetype="pdf") as pdf:
+        pdf[0].insert_text((20, 60), "Preprint")
+        raw = pdf.tobytes()
+
+    def race(paper, root, **kwargs):
+        path = root / kwargs["filename"]
+        path.write_bytes(raw)
+        return OARaceResult(True, pdf_path=str(path))
+
+    def fallback(paper, dest):
+        dest.write_bytes(document(item))
+        return "repository_ok"
+
+    monkeypatch.setattr(svc.router.oa_engine, "download", race)
+    svc.router.public_body_status = cane.body_status
+    svc.router.openalex_content = fallback
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=raw))) as client:
+        result = svc.router.download(rec, client=client, allow_institutional=False)
+    assert result.success and result.channel == "oa:repository"
+    assert [a["detail"] for a in result.attempts] == ["nonfinal_version", "nonfinal_version", "repository_ok"]
+
+
+@pytest.mark.parametrize("version,host,expected", [
+    ("submittedVersion", "hal.science", "submitted_only"),
+    ("acceptedVersion", "hal.science", "accepted_only"),
+    ("publishedVersion", "hal.science", "repository_ok"),
+    ("publishedVersion", "hal.science.example", "no_pdf"),
+    ("publishedVersion", "hal.science:8443", "no_pdf"),
+])
+def test_repository_version_and_credentials(state, monkeypatch, tmp_path, version, host, expected):
+    svc, _ = state
+    item = candidate(4)
+    rec, _ = svc.db.upsert_candidate(item, cane.TOPIC)
+    rec = rec.model_copy(update={"tags": ["cane_oa_verified"]})
+    monkeypatch.setattr(cane.OpenAlexSource, "resolve_api_key", lambda self: "test-only")
+    calls = []
+
+    def serve(req):
+        calls.append(req.url.host)
+        if req.url.host == "api.openalex.org":
+            return httpx.Response(200, json={
+                "id": "https://openalex.org/W123", "doi": item.doi, "open_access": {"is_oa": True},
+                "has_content": {"pdf": version != "publishedVersion"},
+                "locations": [{"is_oa": True, "version": version, "source": {"type": "repository"},
+                               "pdf_url": f"https://{host}/hal-123/document"}],
+            })
+        assert req.url.host == "hal.science" and "authorization" not in req.headers
+        return httpx.Response(200, content=document(item))
+
+    dest = tmp_path / "archive.pdf"
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        assert cane.openalex_content(rec, dest, client=client) == expected
+    assert dest.exists() == (expected == "repository_ok")
+    assert len(calls) == 1 + int(dest.exists())
+
+
 @pytest.fixture()
 def state(tmp_path, monkeypatch):
     # 15:59 UTC is 23:59 in Beijing regardless of the host's local time.

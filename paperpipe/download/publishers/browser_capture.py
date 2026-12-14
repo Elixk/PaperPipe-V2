@@ -91,10 +91,13 @@ _SUPP_URL_RE = re.compile(
 _BOT_CHALLENGE_MARKERS: tuple[str, ...] = (
     "are you a robot",
     "please verify you are a human",
+    "please confirm you are a human",
     "verify you are human",
     "just a moment",
+    "请稍候",
     "attention required! | cloudflare",
     "cf-turnstile",
+    "cf-turnstile-response",
     "challenges.cloudflare.com",
     "bot verification",
     "human verification",

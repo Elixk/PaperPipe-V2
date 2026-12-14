@@ -99,6 +99,7 @@ _WAYF_URL_MARKERS: tuple[str, ...] = (
     "carsioauth",
     "ssologin",
     "authtype=shib",
+    "login.ebsco.com",
     "wayfinder.openathens.net",
 )
 
@@ -230,11 +231,12 @@ _CLICK_IDP_CONSENT_JS = """
     return { clicked: '_eventId_proceed' };
   }
   const body = (document.body ? document.body.innerText : '').toLowerCase();
-  const isConsent = /information to be provided|release of information|attribute release|属性释放|授权以下信息/.test(body);
+  const title = (document.title || '').toLowerCase();
+  const isConsent = /information to be provided|release of information|attribute release|属性释放|授权以下信息|信息发布|将向.*提供以下信息/.test(body + ' ' + title);
   if (!isConsent) return null;
   for (const el of [...document.querySelectorAll('button,input[type="submit"]')].filter(visible)) {
     const t = (el.innerText || el.textContent || el.value || '').trim().toLowerCase();
-    if (/^(accept|continue|agree|allow|确定|同意|继续)$/.test(t)) {
+    if (/^(accept|continue|agree|allow|确定|同意|接受|继续)$/.test(t)) {
       el.click();
       return { clicked: t };
     }
@@ -258,7 +260,7 @@ _CLICK_SSO_ENTRY_JS = """
     if (!raw) return '';
     try { return new URL(raw, location.href).href; } catch { return raw; }
   };
-  const badRe = /buy|purchase|rent|subscribe|recommend|cart|register|create account|forgot|logout|sign out|log out|退出/i;
+  const badRe = /buy|purchase|rent|subscribe|recommend|cart|register|create account|forgot|logout|sign out|log out|退出|remote access/i;
   const controls = [...document.querySelectorAll('a,button,[role="button"],input[type="submit"],input[type="button"]')]
     .filter(visible)
     .map((el) => {

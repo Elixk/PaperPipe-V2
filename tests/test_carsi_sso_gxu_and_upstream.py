@@ -213,6 +213,8 @@ def test_sso_navigator_identity_guardrails_and_platform_pdf_rewrites(tmp_path: P
     assert is_wayf_or_chooser_url("https://wayf.springernature.com/") is True
     assert is_wayf_or_chooser_url("https://fsso.cnki.net/") is True
     assert is_wayf_or_chooser_url("https://pubs.acs.org/action/ssostart") is True
+    assert is_wayf_or_chooser_url("https://login.ebsco.com/?profId=ehost") is True
+    assert is_bot_challenge_page("请稍候…", "<input name='cf-turnstile-response'/>", "https://www.sciencedirect.com/") is True
 
     # Locale-aware institution query
     assert pick_institution_query("https://fsso.cnki.net/", "<html>选择学校</html>", identity) == "广西大学"

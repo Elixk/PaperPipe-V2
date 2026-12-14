@@ -887,7 +887,6 @@ class IsolatedBrowserPool:
                 dict.fromkeys(
                     [
                         *(args or []),
-                        "--disable-features=CrossOriginOpenerPolicy",
                         "--test-type",
                     ]
                 )

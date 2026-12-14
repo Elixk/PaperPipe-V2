@@ -60,7 +60,7 @@ _FEDERATION_MARKERS: tuple[str, ...] = (
     "中国教育和科研计算机网",
 )
 
-_GENERIC_INSTITUTION_INPUT_SELECTORS: tuple[str, ...] = (
+_MODAL_INSTITUTION_INPUT_SELECTORS: tuple[str, ...] = (
     "input.inst-typeahead-input",
     'input[aria-label="Search for your Institution"]',
     'input[aria-label*="Institution" i]',
@@ -70,18 +70,22 @@ _GENERIC_INSTITUTION_INPUT_SELECTORS: tuple[str, ...] = (
     "#institution-search",
     "#idpSelectInput",
     "#schoolName",
-    "#university",
-    "#orgName",
     'input[name="institution"]',
-    'input[name="org"]',
-    'input[name="school"]',
     'input[id*="institution" i]',
-    'input[id*="school" i]',
     'input[placeholder*="institution" i]',
-    'input[placeholder*="university" i]',
-    'input[placeholder*="organization" i]',
     'input[placeholder*="学校"]',
     'input[placeholder*="机构"]',
+)
+
+_GENERIC_INSTITUTION_INPUT_SELECTORS: tuple[str, ...] = (
+    *_MODAL_INSTITUTION_INPUT_SELECTORS,
+    "#university",
+    "#orgName",
+    'input[name="org"]',
+    'input[name="school"]',
+    'input[id*="school" i]',
+    'input[placeholder*="university" i]',
+    'input[placeholder*="organization" i]',
     'input[placeholder*="高校"]',
     'input[type="search"]',
 )
@@ -731,17 +735,49 @@ class SsoNavigator:
             return res
         return None
 
+    def _has_visible_institution_input(
+        self,
+        page: Any,
+        profile: PublisherProfile | None = None,
+    ) -> bool:
+        """Return True if an explicit institutional WAYF/modal search input is currently visible."""
+        locator_fn = getattr(page, "locator", None)
+        if not callable(locator_fn):
+            return False
+        selectors = list(
+            dict.fromkeys(
+                [
+                    *(profile.institution_input_selectors if profile else ()),
+                    *_MODAL_INSTITUTION_INPUT_SELECTORS,
+                ]
+            )
+        )
+        for sel in selectors:
+            if sel.strip() == 'input[type="search"]':
+                continue
+            try:
+                if locator_fn(sel).first.is_visible(timeout=250):
+                    return True
+            except Exception:
+                continue
+        return False
+
     def _try_fill_institution_input(
         self,
         page: Any,
         query: str,
         profile: PublisherProfile | None = None,
+        *,
+        strict_modal_only: bool = False,
     ) -> bool:
+        base_selectors = (
+            _MODAL_INSTITUTION_INPUT_SELECTORS if strict_modal_only else _GENERIC_INSTITUTION_INPUT_SELECTORS
+        )
         selectors = list(
             dict.fromkeys(
                 [
                     *(profile.institution_input_selectors if profile else ()),
-                    *_GENERIC_INSTITUTION_INPUT_SELECTORS,
+                    *base_selectors,
                 ]
             )
         )
@@ -803,6 +839,8 @@ class SsoNavigator:
         self,
         page: Any,
         profile: PublisherProfile | None = None,
+        *,
+        strict_modal_only: bool = False,
     ) -> str:
         """Select CARSI / Guangxi University on a WAYF or publisher chooser page.
 
@@ -841,9 +879,9 @@ class SsoNavigator:
         except Exception:
             pass
 
-        # 3. Search input fill + dropdown click (WAYF / SeamlessAccess / CARSI DS / CNKI FSSO)
+        # 3. Search input fill + dropdown click (WAYF / SeamlessAccess / CARSI DS / CNKI FSSO / IEEE modal)
         query = pick_institution_query(cur_url, html, self.identity)
-        if self._try_fill_institution_input(page, query, profile):
+        if self._try_fill_institution_input(page, query, profile, strict_modal_only=strict_modal_only):
             return f"filled_institution:{query}"
 
         # 4. Federation picker fallback (click CARSI / China CERNET Federation to reveal school list)
@@ -991,6 +1029,13 @@ class SsoNavigator:
                     events=tuple(events),
                 )
 
+            # 4.5 In-page institutional modal already open (e.g. IEEE Xplore input.inst-typeahead-input)
+            if self._has_visible_institution_input(page, profile):
+                modal_action = self.select_institution_on_wayf(page, profile, strict_modal_only=True)
+                if modal_action:
+                    events.append(modal_action)
+                    continue
+
             # 5. Publisher landing page: try clicking institutional login CTA
             clicked = self.click_sso_entry(page, profile)
             if clicked is not None:
@@ -998,7 +1043,7 @@ class SsoNavigator:
                 continue
 
             # 6. Fallback: publisher page may inline a WAYF widget without changing URL
-            inline_action = self.select_institution_on_wayf(page, profile)
+            inline_action = self.select_institution_on_wayf(page, profile, strict_modal_only=True)
             if inline_action:
                 events.append(inline_action)
                 continue

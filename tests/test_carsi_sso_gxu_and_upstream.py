@@ -39,6 +39,7 @@ from paperpipe.download.oa.racing import OARacingEngine
 from paperpipe.download.publishers.browser_capture import (
     BrowserCaptureResult,
     BrowserPdfCapturer,
+    extract_ieee_pdf_urls,
     is_bot_challenge_page,
 )
 from paperpipe.download.publishers.elsevier_api import (
@@ -230,6 +231,16 @@ def test_sso_navigator_identity_guardrails_and_platform_pdf_rewrites(tmp_path: P
     reg = default_registry()
     acs_pdfs = rewrite_platform_pdf_candidates("https://pubs.acs.org/doi/epdf/10.1021/acs.jafc.6c07582", "10.1021/acs.jafc.6c07582", reg.get_profile("acs"))
     assert "https://pubs.acs.org/doi/pdf/10.1021/acs.jafc.6c07582?download=true" in acs_pdfs
+
+    # IEEE direct PDF stream & stamp viewer URL extraction
+    assert extract_ieee_pdf_urls("https://ieeexplore.ieee.org/document/10487003") == [
+        "https://ieeexplore.ieee.org/stampPDF/getPDF.jsp?tp=&arnumber=10487003&ref=",
+        "https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=10487003",
+    ]
+    assert extract_ieee_pdf_urls("https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=10487003")[0].endswith(
+        "arnumber=10487003&ref="
+    )
+    assert extract_ieee_pdf_urls("https://link.springer.com/article/10.1007/s11104-026-09204-0") == []
 
     siam_pdfs = rewrite_platform_pdf_candidates("https://epubs.siam.org/doi/book/10.1137/1.9781611976458", "10.1137/1.9781611976458")
     assert "https://epubs.siam.org/doi/pdf/10.1137/1.9781611976458?download=true" in siam_pdfs
@@ -683,6 +694,54 @@ def test_upstream_tracker_enforces_strict_mit_license_gate() -> None:
     assert by_repo["dr-dumpling/PaperSearch"]["license_gate"] == "BLOCKED_LICENSE"
     assert by_repo["Rimagination/instsci"]["up_to_date"] is True
     assert by_repo["Jarvis-Towne/paper-feed"]["license_gate"] == "REVIEW_LICENSE_REQUIRED"
+
+
+def test_browser_capturer_embedded_iframe_and_context_request_pdf(tmp_path: Path) -> None:
+    cfg = load_config(tmp_path / "iframe_capture")
+    cfg.ensure_dirs()
+    capturer = BrowserPdfCapturer(cfg, IsolatedBrowserPool(cfg, auto_discover_cdp=False))
+    valid_pdf = _make_pdf_bytes("IEEE Visualization Full Paper", pages=4)
+    seen_calls: list[tuple[str, dict[str, str]]] = []
+
+    class _Resp:
+        def __init__(self, ok: bool, payload: bytes) -> None:
+            self.ok = ok
+            self._payload = payload
+
+        def body(self) -> bytes:
+            return self._payload
+
+    class _ReqApi:
+        def get(self, url: str, *, headers: dict[str, str] | None = None, timeout: int = 30000) -> _Resp:
+            seen_calls.append((url, dict(headers or {})))
+            if "getPDF.jsp" in url:
+                return _Resp(True, valid_pdf)
+            return _Resp(True, b"<!doctype html><html><body>Not a PDF</body></html>")
+
+    class _FakeCtx:
+        request = _ReqApi()
+
+        def cookies(self) -> list[dict[str, Any]]:
+            return []
+
+    class _FakePage:
+        def evaluate(self, _js: str) -> list[str]:
+            return [
+                "/assets/mmc1_supplementary.pdf",
+                "/viewer/html_placeholder.pdf",
+                "/stampPDF/getPDF.jsp?tp=&arnumber=10487003&ref=",
+            ]
+
+    dest_pdf = tmp_path / "ieee_captured.pdf"
+    stamp_url = "https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=10487003"
+    res = capturer._try_embedded_iframe_pdf(_FakePage(), _FakeCtx(), dest_pdf, "carsi", stamp_url)
+    assert res is not None
+    assert res.status == "archived"
+    assert res.pdf_url == "https://ieeexplore.ieee.org/stampPDF/getPDF.jsp?tp=&arnumber=10487003&ref="
+    assert dest_pdf.read_bytes() == valid_pdf
+    # Supplementary iframe URL must be skipped before hitting context.request.get
+    assert all("mmc1" not in u for u, _ in seen_calls)
+    assert seen_calls[-1][1].get("Referer") == stamp_url
 
 
 # ---------------------------------------------------------------------------

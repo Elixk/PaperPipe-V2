@@ -297,6 +297,25 @@ def extract_pmc_pdf_href(html: str, page_url: str) -> str:
     return ""
 
 
+def extract_ieee_pdf_urls(page_url: str) -> list[str]:
+    """Derive direct IEEE Xplore PDF stream & stamp viewer URLs from ``/document/<id>`` or ``/book/<id>``."""
+    parsed = urlparse(page_url or "")
+    if "ieeexplore.ieee.org" not in (parsed.hostname or "").lower():
+        return []
+    m = re.search(r"/(?:document|book)/(\d+)", parsed.path)
+    if not m:
+        qs_m = re.search(r"arnumber=(\d+)", parsed.query or "")
+        if not qs_m:
+            return []
+        arnumber = qs_m.group(1)
+    else:
+        arnumber = m.group(1)
+    return [
+        f"https://ieeexplore.ieee.org/stampPDF/getPDF.jsp?tp=&arnumber={arnumber}&ref=",
+        f"https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber={arnumber}",
+    ]
+
+
 def extract_ieee_stamp_url(page_url: str) -> str:
     """Convert an IEEE Xplore ``/document/<id>`` or ``/book/<id>`` URL into its PDF ``stamp.jsp`` URL."""
     parsed = urlparse(page_url or "")
@@ -519,6 +538,74 @@ class BrowserPdfCapturer:
                 pass
         return 120.0
 
+    def _try_context_request_pdf(
+        self,
+        context: Any,
+        url: str,
+        dest_pdf: Path,
+        channel: str,
+        final_url: str,
+    ) -> BrowserCaptureResult | None:
+        """Fetch a direct/iframe PDF URL using the authenticated browser context's cookie jar."""
+        if not url or is_supplementary_pdf_url(url):
+            return None
+        req_api = getattr(context, "request", None)
+        get_fn = getattr(req_api, "get", None) if req_api is not None else None
+        if not callable(get_fn):
+            return None
+        headers = {"Referer": final_url} if final_url.startswith(("http://", "https://")) else {}
+        try:
+            resp = get_fn(url, headers=headers, timeout=30000) if headers else get_fn(url, timeout=30000)
+            if not getattr(resp, "ok", False):
+                return None
+            body = resp.body()
+            if not isinstance(body, (bytes, bytearray)):
+                return None
+            raw = bytes(body)
+            if not check_pdf_bytes(raw) or is_supplementary_pdf_bytes(raw):
+                return None
+            vr = write_validated_pdf(raw, dest_pdf)
+            self._sync_carsi_cookies_readonly(context, channel)
+            if not vr.valid:
+                return None
+            return BrowserCaptureResult(
+                status="archived",
+                detail=f"browser_ctx_req:{url[:140]}",
+                pdf_url=url,
+                final_url=final_url,
+                pdf_bytes=len(raw),
+            )
+        except Exception as exc:
+            logger.debug("browser_ctx_request_pdf_error url=%s err=%s", url[:120], exc)
+            return None
+
+    def _try_embedded_iframe_pdf(
+        self,
+        page: Any,
+        context: Any,
+        dest_pdf: Path,
+        channel: str,
+        final_url: str,
+    ) -> BrowserCaptureResult | None:
+        """Extract embedded PDF ``<iframe src>`` / ``<embed src>`` (IEEE stamp, ProQuest, EBSCO, CN readers)."""
+        try:
+            srcs = page.evaluate(
+                """() => [...document.querySelectorAll('iframe[src],embed[src],object[data]')]
+                  .map(el => el.src || el.getAttribute('src') || el.getAttribute('data') || '')
+                  .filter(u => /pdf|getpdf|contentprovider|download/i.test(u))
+                  .slice(0, 4)"""
+            )
+        except Exception:
+            return None
+        if not isinstance(srcs, list):
+            return None
+        for raw_src in srcs:
+            resolved = urljoin(final_url, str(raw_src or "").strip())
+            hit = self._try_context_request_pdf(context, resolved, dest_pdf, channel, final_url)
+            if hit is not None:
+                return hit
+        return None
+
     def _try_pdf_strategies(
         self,
         *,
@@ -569,15 +656,20 @@ class BrowserPdfCapturer:
                 if self._wait_for_capture(page, interceptor, pow_wait_sec):
                     return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
 
-        # --- Strategy 3: IEEE Xplore stamp.jsp PDF viewer iframe (articles & IEL/IET eBooks) ---
-        ieee_stamp = extract_ieee_stamp_url(final_url)
-        if ieee_stamp:
+        # --- Strategy 3: IEEE Xplore direct PDF stream + stamp.jsp iframe (articles & IEL/IET eBooks) ---
+        for ieee_url in extract_ieee_pdf_urls(final_url):
+            hit = self._try_context_request_pdf(context, ieee_url, dest_pdf, channel, final_url)
+            if hit is not None:
+                return hit
             try:
-                page.goto(ieee_stamp, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+                page.goto(ieee_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
             except Exception:
                 pass
-            if self._wait_for_capture(page, interceptor, wait_sec):
+            if self._wait_for_capture(page, interceptor, min(10.0, wait_sec)):
                 return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
+            iframe_hit = self._try_embedded_iframe_pdf(page, context, dest_pdf, channel, str(getattr(page, "url", "") or final_url))
+            if iframe_hit is not None:
+                return iframe_hit
 
         # --- Strategy 4: Generic same-tab PDF button click (articles, books, newspapers, CN fulltext) ---
         try:
@@ -587,8 +679,11 @@ class BrowserPdfCapturer:
         if isinstance(clicked, dict) and (clicked.get("text") or clicked.get("href")):
             if self._wait_for_capture(page, interceptor, min(12.0, wait_sec)):
                 return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
+            iframe_hit = self._try_embedded_iframe_pdf(page, context, dest_pdf, channel, str(getattr(page, "url", "") or final_url))
+            if iframe_hit is not None:
+                return iframe_hit
 
-        # --- Strategy 5: Direct navigation to extracted + citation_pdf_url + platform-rewritten PDF links ---
+        # --- Strategy 5: Direct navigation / authenticated context request to extracted + platform-rewritten PDF links ---
         meta_pdfs = re.findall(
             r'<meta[^>]+name=["\']citation_pdf_url["\'][^>]+content=["\']([^"\']+)["\']',
             html or "",
@@ -611,6 +706,13 @@ class BrowserPdfCapturer:
                 pass
             if self._wait_for_capture(page, interceptor, min(10.0, wait_sec)):
                 return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
+            cur_url = str(getattr(page, "url", "") or final_url)
+            iframe_hit = self._try_embedded_iframe_pdf(page, context, dest_pdf, channel, cur_url)
+            if iframe_hit is not None:
+                return iframe_hit
+            direct_hit = self._try_context_request_pdf(context, cur_url or resolved, dest_pdf, channel, final_url)
+            if direct_hit is not None:
+                return direct_hit
 
         return None
 
@@ -934,6 +1036,7 @@ __all__ = [
     "SCIENCEDIRECT_VIEW_PDF_JS",
     "build_cdp_fetch_patterns",
     "decode_cdp_body",
+    "extract_ieee_pdf_urls",
     "extract_ieee_stamp_url",
     "extract_pmc_pdf_href",
     "is_bot_challenge_page",

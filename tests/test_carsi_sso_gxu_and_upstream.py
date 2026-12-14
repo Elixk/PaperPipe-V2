@@ -744,6 +744,45 @@ def test_browser_capturer_embedded_iframe_and_context_request_pdf(tmp_path: Path
     assert seen_calls[-1][1].get("Referer") == stamp_url
 
 
+def test_sso_navigator_brings_headed_tab_to_front_on_challenge_not_headless(tmp_path: Path) -> None:
+    cfg = load_config(tmp_path / "sso_front")
+    nav = SsoNavigator(cfg, bot_challenge_fn=lambda t, _h, _u: "just a moment" in t.lower())
+
+    class _ChallengePage:
+        def __init__(self) -> None:
+            self.url = "https://www.sciencedirect.com/science/article/pii/S0926669026023174"
+            self.front_calls = 0
+
+        def title(self) -> str:
+            return "Just a moment..."
+
+        def content(self) -> str:
+            return "<html><body>Checking your browser</body></html>"
+
+        def evaluate(self, _js: str, *_args: Any) -> None:
+            return None
+
+        def bring_to_front(self) -> None:
+            self.front_calls += 1
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+    p_headless = _ChallengePage()
+    out_hl = nav.drive_institutional_login(
+        p_headless, article_url=p_headless.url, is_headed=False, interactive_wait_sec=1.0
+    )
+    assert out_hl.state == "needs_human_auth"
+    assert p_headless.front_calls == 0
+
+    p_headed = _ChallengePage()
+    out_hd = nav.drive_institutional_login(
+        p_headed, article_url=p_headed.url, is_headed=True, interactive_wait_sec=0.05
+    )
+    assert out_hd.state == "needs_human_auth"
+    assert p_headed.front_calls == 1
+
+
 # ---------------------------------------------------------------------------
 # Real Chromium E2E Test: Publisher -> Auto SSO -> WAYF GXU -> IdP Consent -> View PDF -> CDP 204
 # ---------------------------------------------------------------------------

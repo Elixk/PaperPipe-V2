@@ -898,6 +898,15 @@ class SsoNavigator:
 
         return ""
 
+    @staticmethod
+    def _bring_to_front(page: Any) -> None:
+        fn = getattr(page, "bring_to_front", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
     def drive_institutional_login(
         self,
         page: Any,
@@ -929,9 +938,10 @@ class SsoNavigator:
             title = self._safe_title(page)
             html = self._safe_html(page)
 
-            # 1. Bot challenge / Cloudflare Turnstile: wait in headed mode, never bypass
+            # 1. Bot challenge / Cloudflare Turnstile: bring tab to front & wait in headed mode, never bypass
             if self._is_bot_challenge is not None and self._is_bot_challenge(title, html, cur_url):
                 if is_headed and time.monotonic() < human_deadline:
+                    self._bring_to_front(page)
                     events.append("waiting_human_challenge")
                     if self._wait_for_human_transition(
                         page,
@@ -961,6 +971,7 @@ class SsoNavigator:
                     events.append("auto_idp_consent")
                     continue
                 if is_headed and time.monotonic() < human_deadline:
+                    self._bring_to_front(page)
                     events.append("waiting_human_idp")
                     if self._wait_for_human_transition(
                         page,

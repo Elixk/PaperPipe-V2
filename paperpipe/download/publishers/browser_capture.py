@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 CaptureStatus = Literal["archived", "no_entitlement", "needs_human_auth", "failed"]
 
 CDP_PDF_URL_PATTERNS: tuple[str, ...] = (
-    "*sciencedirectassets.com*",
+    "*pdf.sciencedirectassets.com*",
     "*pdfft*",
     "*.pdf*",
     "*pmc.ncbi.nlm.nih.gov*/pdf/*",
@@ -58,11 +58,11 @@ CDP_PDF_URL_PATTERNS: tuple[str, ...] = (
     "*pubs.rsc.org*/articlepdf/*",
     "*pubs.rsc.org*/chapterpdf/*",
     "*iopscience.iop.org*/pdf*",
-    "*silverchair-cdn*",
+    "*silverchair-cdn*pdf*",
     "*academic.oup.com*article-pdf*",
     "*dl.acm.org/doi/pdf/*",
     "*journals.sagepub.com/doi/pdf/*",
-    "*cambridge.org*core*services*",
+    "*cambridge.org*core*services*content/view*",
     "*proquest.com*pdf*",
     "*ebscohost.com*contentprovider*",
     "*ebscohost.com*pdf*",

@@ -544,3 +544,29 @@ def test_verify_body_guard_and_daemon_file_lock(tmp_path):
         assert rep.ok is True and rep.skipped_locked is True
     rep2 = daemon.tick()
     assert rep2.ok is True and rep2.skipped_locked is False
+
+
+def test_loopback_transport_forces_identity_encoding_and_finishes_without_eof():
+    from paperpipe.sinks.cropcanon_files import _LoopbackJsonTransport
+
+    seen_headers: dict[str, str] = {}
+
+    class _NoEofStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'{"success":true,"data":{"id":"doc-1"}}'
+            raise AssertionError("Should stop reading once complete JSON object arrives")
+
+    class _FakeInner(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            seen_headers.update({k.lower(): v for k, v in request.headers.items()})
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/json; charset=utf-8", "Connection": "close"},
+                stream=_NoEofStream(),
+            )
+
+    with httpx.Client(transport=_LoopbackJsonTransport(_FakeInner())) as client:
+        resp = client.get("http://127.0.0.1:29522/api/v1/knowledge/doc-1")
+    assert seen_headers.get("accept-encoding") == "identity"
+    assert seen_headers.get("connection") == "close"
+    assert resp.status_code == 200 and resp.json()["data"]["id"] == "doc-1"

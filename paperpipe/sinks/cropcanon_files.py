@@ -262,6 +262,9 @@ class _LoopbackJsonTransport(httpx.BaseTransport):
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         if request.url.scheme != "http" or request.url.host not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("Loopback transport only serves local tunnel endpoints")
+        # Prevent Nginx gzip compression on loopback JSON so complete-JSON early return always engages.
+        request.headers["Accept-Encoding"] = "identity"
+        request.headers["Connection"] = "close"
         response = self.inner.handle_request(request)
         h = response.headers
         if (

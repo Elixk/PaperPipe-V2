@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -712,44 +712,116 @@ class OARacingEngine:
                 last_detail = detail
         return _SourceOutcome("crossref_links", self._attempt("crossref_links", False, last_detail, url=api_url, detail=last_detail, t0=t0))
 
+    @staticmethod
+    def _extract_openaire_v3_urls(payload: dict[str, Any], doi: str, *, limit: int = 5) -> list[str]:
+        """Extract verified OA URLs from OpenAIRE Graph v3 (MIT instsci-v0.2.0 adapted)."""
+        def _doi_key(val: str) -> str:
+            s = str(val or "").strip()
+            if s.lower().startswith(("https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/")):
+                s = unquote(urlsplit(s).path.lstrip("/"))
+            return s.lower()
+
+        target = _doi_key(doi)
+        products = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(products, list):
+            return []
+        pdf_urls: list[str] = []
+        other_urls: list[str] = []
+        seen: set[str] = set()
+        for product in products:
+            if not isinstance(product, dict):
+                continue
+            pids = product.get("pids") or []
+            if not isinstance(pids, list) or not any(
+                isinstance(pid, dict)
+                and str(pid.get("scheme", "")).lower() == "doi"
+                and _doi_key(str(pid.get("value", ""))) == target
+                for pid in pids
+            ):
+                continue
+            for instance in product.get("instances") or []:
+                if not isinstance(instance, dict):
+                    continue
+                access = instance.get("accessRight") or {}
+                if not isinstance(access, dict):
+                    continue
+                if access.get("code") != "c_abf2" and str(access.get("label", "")).lower() not in {"open", "open access"}:
+                    continue
+                for raw in instance.get("urls") or []:
+                    if not isinstance(raw, str):
+                        continue
+                    url = raw.strip()
+                    try:
+                        parsed = urlsplit(url)
+                    except ValueError:
+                        continue
+                    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+                        continue
+                    if parsed.hostname.lower() in {"doi.org", "dx.doi.org"} or url in seen:
+                        continue
+                    seen.add(url)
+                    if unquote(parsed.path).lower().endswith(".pdf"):
+                        pdf_urls.append(url)
+                    else:
+                        other_urls.append(url)
+        return (pdf_urls + other_urls)[: max(0, limit)]
+
     def _try_openaire_oa(self, client: httpx.Client, info: dict[str, Any], tmp_path: Path) -> _SourceOutcome:
         t0 = time.monotonic()
         doi = info["doi"]
         if not doi:
             return _SourceOutcome("openaire_oa", self._attempt("openaire_oa", False, "skipped_no_doi", t0=t0))
-        api_url = f"https://api.openaire.eu/search/publications?doi={quote(doi, safe='')}&format=json"
-        try:
-            resp = client.get(api_url, headers=self._headers())
-        except Exception as exc:
-            return _SourceOutcome("openaire_oa", self._attempt("openaire_oa", False, "request_error", url=api_url, detail=str(exc), t0=t0))
-        if resp.status_code >= 400:
-            return _SourceOutcome("openaire_oa", self._attempt("openaire_oa", False, f"http_{resp.status_code}", url=api_url, t0=t0))
-        data = resp.json() or {}
-        results = ((data.get("response") or {}).get("results") or {}).get("result") or []
-        if isinstance(results, dict):
-            results = [results]
+
         urls: list[str] = []
-        for pub in results:
-            if not isinstance(pub, dict):
-                continue
-            main = ((pub.get("metadata") or {}).get("oaf:entity") or {}).get("oaf:result") or {}
-            access = main.get("bestaccessright") or {}
-            if isinstance(access, dict) and access.get("classid") and access.get("classid") != "OPEN":
-                continue
-            children = (main.get("children") or {}).get("result") or []
-            if isinstance(children, dict):
-                children = [children]
-            for child in children:
-                if not isinstance(child, dict):
+        v3_url = f"https://api.openaire.eu/graph/v3/research-products?pid={quote(doi, safe='')}&type=publication&pageSize=10"
+        api_url = v3_url
+        v3_error = ""
+        try:
+            resp_v3 = client.get(v3_url, headers=self._headers())
+            if resp_v3.status_code == 200:
+                urls.extend(self._extract_openaire_v3_urls(resp_v3.json() or {}, doi))
+            else:
+                v3_error = f"http_{resp_v3.status_code}"
+        except Exception as exc:
+            v3_error = f"request_error:{type(exc).__name__}"
+
+        # Legacy OpenAIRE search endpoint fallback (preserves backward compatibility)
+        if not urls:
+            legacy_url = f"https://api.openaire.eu/search/publications?doi={quote(doi, safe='')}&format=json"
+            api_url = legacy_url
+            try:
+                resp = client.get(legacy_url, headers=self._headers())
+            except Exception as exc:
+                return _SourceOutcome("openaire_oa", self._attempt("openaire_oa", False, "request_error", url=api_url, detail=str(exc), t0=t0))
+            if resp.status_code >= 400:
+                detail = v3_error or f"http_{resp.status_code}"
+                return _SourceOutcome("openaire_oa", self._attempt("openaire_oa", False, f"http_{resp.status_code}", url=api_url, detail=detail, t0=t0))
+            data = resp.json() or {}
+            results = ((data.get("response") or {}).get("results") or {}).get("result") or []
+            if isinstance(results, dict):
+                results = [results]
+            for pub in results:
+                if not isinstance(pub, dict):
                     continue
-                inst = child.get("instance") or {}
-                if isinstance(inst, dict):
-                    u_obj = inst.get("url")
-                    if isinstance(u_obj, dict) and u_obj.get("$"):
-                        urls.append(str(u_obj["$"]).strip())
-                    wr = inst.get("webresource")
-                    if isinstance(wr, dict) and isinstance(wr.get("url"), dict) and wr["url"].get("$"):
-                        urls.append(str(wr["url"]["$"]).strip())
+                main = ((pub.get("metadata") or {}).get("oaf:entity") or {}).get("oaf:result") or {}
+                access = main.get("bestaccessright") or {}
+                if isinstance(access, dict) and access.get("classid") and access.get("classid") != "OPEN":
+                    continue
+                children = (main.get("children") or {}).get("result") or []
+                if isinstance(children, dict):
+                    children = [children]
+                for child in children:
+                    if not isinstance(child, dict):
+                        continue
+                    inst = child.get("instance") or {}
+                    if isinstance(inst, dict):
+                        u_obj = inst.get("url")
+                        if isinstance(u_obj, dict) and u_obj.get("$"):
+                            urls.append(str(u_obj["$"]).strip())
+                        wr = inst.get("webresource")
+                        if isinstance(wr, dict) and isinstance(wr.get("url"), dict) and wr["url"].get("$"):
+                            urls.append(str(wr["url"]["$"]).strip())
+
         last_detail = "no_openaire_pdf"
         for pdf_url in dict.fromkeys(u for u in urls if u.startswith(("http://", "https://"))):
             ok, cand, detail = self._download_pdf_candidate(

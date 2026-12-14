@@ -414,6 +414,36 @@ def create_app(
         items = svc.publisher_matrix()
         return {"count": len(items), "publishers": items}
 
+    @app.get("/api/auth/status")
+    def auth_status_endpoint() -> dict[str, Any]:
+        return svc.auth_status()
+
+    @app.get("/api/gxu/resources")
+    def gxu_library_resources_endpoint(
+        resource_type: str = Query(default="all"),
+        access_mode: str = Query(default="all"),
+        language: str = Query(default="all"),
+        include_discontinued: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        from ..auth.gxu_library import gxu_library_summary, list_gxu_discontinued, list_gxu_resources
+
+        resources = [
+            r.to_dict()
+            for r in list_gxu_resources(
+                resource_type=resource_type,
+                access_mode=access_mode,
+                language=language,
+            )
+        ]
+        payload: dict[str, Any] = {
+            "summary": gxu_library_summary(),
+            "count": len(resources),
+            "resources": resources,
+        }
+        if include_discontinued:
+            payload["discontinued_2026"] = list_gxu_discontinued()
+        return payload
+
     @app.get("/api/auth/queue")
     def list_auth_queue(status: str | None = None) -> dict[str, Any]:
         tasks = [t.model_dump() for t in svc.db.list_auth_tasks(status=status)]

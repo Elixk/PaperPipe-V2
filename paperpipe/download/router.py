@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -18,6 +20,7 @@ from ..auth.browser_pool import (
 )
 from ..auth.carsi_broker import CarsiBroker
 from ..auth.ezproxy import EZProxyClient
+from ..auth.gxu_library import find_gxu_discontinued_by_url
 from ..auth.webvpn import WebVPNClient
 from ..core.config import PaperPipeConfig
 from ..core.db import PaperPipeDB
@@ -36,6 +39,7 @@ from .oa.pdf_guard import MIN_VALID_PDF_BYTES, is_valid_pdf_file, write_validate
 from .oa.racing import OARacingEngine
 from .publishers.adapters_gxu import analyze_with_adapter
 from .publishers.browser_capture import BrowserPdfCapturer
+from .publishers.elsevier_api import fetch_elsevier_api_pdf, resolve_elsevier_credentials
 from .publishers.extractor import PublisherPageAnalyzer
 from .publishers.registry import PublisherRegistry, default_registry
 
@@ -73,7 +77,6 @@ class DownloadRouter:
         self.carsi_broker = CarsiBroker(cfg, db=db, pool=self.browser_pool, lock=self.lock)
         self.webvpn_client = WebVPNClient(cfg, db=db, lock=self.lock, pool=self.browser_pool)
         self.ezproxy_client = EZProxyClient(cfg.institution.ezproxy_prefix) if cfg.institution.ezproxy_prefix else None
-        self.cn_router = DomesticCNRouter(cfg, client=client)
         env_browser = os.environ.get("PAPERPIPE_BROWSER_FALLBACK", "1").strip().lower() not in (
             "0",
             "false",
@@ -89,6 +92,12 @@ class DownloadRouter:
             self.browser_pool,
             registry=self.publishers,
             carsi_broker=self.carsi_broker,
+        )
+        self.cn_router = DomesticCNRouter(
+            cfg,
+            client=client,
+            browser_capturer=self.browser_capturer,
+            enable_browser_fallback=self.enable_browser_fallback,
         )
 
     def _is_chinese_paper(self, paper: PaperRecord) -> bool:
@@ -110,6 +119,13 @@ class DownloadRouter:
             "pishu.com.cn",
             "cei.cn",
             "chndoi.org",
+            "sslibrary.com",
+            "cadal.edu.cn",
+            "apabi.com",
+            "bookan.com.cn",
+            "dachengdata.com",
+            "se.zhangyue.com",
+            "ersjk.com",
         )
         return any(h in (paper.url or "").lower() for h in cn_hosts)
 
@@ -185,6 +201,15 @@ class DownloadRouter:
         if cached_ent and cached_ent.get("status") == "no_entitlement":
             self.db.record_publisher_outcome(pub_id, pub_name, pub_cat, channel, "no_entitlement", "cached")
             return "no_entitlement", pub_id, f"cached_no_entitlement:{ent_key}"
+
+        # Optional direct Elsevier API FULL XML -> MAIN PDF lane when ELSEVIER_API_KEY is configured
+        if pub_id == "elsevier" and c_doi and resolve_elsevier_credentials()[0]:
+            els_bytes, els_detail = fetch_elsevier_api_pdf(c_doi, client=client)
+            if els_bytes is not None:
+                vr = write_validated_pdf(els_bytes, dest_pdf)
+                if vr.valid:
+                    self.db.record_publisher_outcome(pub_id, pub_name, pub_cat, channel, "VERIFIED", els_detail[:180])
+                    return "archived", pub_id, els_detail
 
         article_url = paper.url or (f"https://doi.org/{c_doi}" if c_doi else "")
         if not article_url:
@@ -263,6 +288,15 @@ class DownloadRouter:
         self.db.record_publisher_outcome(pub_id, pub_name, pub_cat, channel, "failed", analysis.reason or "no_valid_pdf")
         return "failed", pub_id, analysis.reason or "no_valid_pdf"
 
+    @contextmanager
+    def browser_session(self, channel: Literal["carsi", "webvpn"] = "carsi") -> Iterator[None]:
+        """Lazily keep a single persistent/attached browser open across a batch of downloads."""
+        if not self.enable_browser_fallback:
+            yield
+            return
+        with self.browser_pool.batch_session(channel):
+            yield
+
     def _should_try_browser_capture(
         self,
         http_status: str,
@@ -275,7 +309,10 @@ class DownloadRouter:
         if http_status in ("archived", "no_entitlement"):
             return False
         if http_status == "needs_human_auth":
-            return self.browser_pool.has_warm_profile(channel)
+            return (
+                self.browser_pool.has_warm_profile(channel)
+                or not self.browser_pool.headless
+            )
         return True
 
     def _try_publisher_browser(
@@ -439,6 +476,21 @@ class DownloadRouter:
                     error_detail=detail,
                     attempts=attempts,
                 )
+
+            # Guard against GXU 2026 discontinued non-OA institutional databases (save wasted CARSI retries)
+            if self.cfg.institution.code.lower() == "gxu" and paper.url:
+                disc = find_gxu_discontinued_by_url(paper.url)
+                if disc is not None and not disc.get("oa_allowed", False):
+                    detail = f"gxu_discontinued_2026:{disc.get('name', '')}: {disc.get('reason', '')}"
+                    attempts.append({"tier": "gxu_entitlement_guard", "ok": False, "status": "no_entitlement", "detail": detail})
+                    return DownloadOutcome(
+                        success=False,
+                        status="no_entitlement",
+                        channel="gxu_catalog",
+                        error_code="gxu_discontinued_2026",
+                        error_detail=detail,
+                        attempts=attempts,
+                    )
 
             # Tier 3: Domestic Chinese full-stack router (chndoi/editorial -> CNKI 3-lane -> Wanfang -> VIP -> Chaoxing/Airiti/RDFYBK/Pishu/CEI)
             if self._is_chinese_paper(paper):

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -25,13 +26,20 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote, urljoin, urlparse
 
-from ...auth.browser_pool import IsolatedBrowserPool
+from ...auth.browser_pool import AttachedContextProxy, IsolatedBrowserPool
 from ...auth.proxy import select_proxy_for_url
 from ...core.config import DEFAULT_CN_NO_PROXY, PaperPipeConfig
 from ...core.models import PaperRecord, canonicalize_doi
 from ..oa.pdf_guard import check_pdf_bytes, write_validated_pdf
 from .adapters_gxu import analyze_with_adapter
 from .registry import PublisherRegistry, default_registry
+from .sso_navigator import (
+    SsoNavigator,
+    has_institution_session_banner,
+    is_idp_login_url,
+    is_wayf_or_chooser_url,
+    rewrite_platform_pdf_candidates,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,10 +55,31 @@ CDP_PDF_URL_PATTERNS: tuple[str, ...] = (
     "*ieeexplore.ieee.org*/stampPDF/*",
     "*link.springer.com/content/pdf/*",
     "*spj.science.org*/doi/pdf/*",
+    "*pubs.rsc.org*/articlepdf/*",
+    "*pubs.rsc.org*/chapterpdf/*",
+    "*iopscience.iop.org*/pdf*",
+    "*silverchair-cdn*",
+    "*academic.oup.com*article-pdf*",
+    "*dl.acm.org/doi/pdf/*",
+    "*journals.sagepub.com/doi/pdf/*",
+    "*cambridge.org*core*services*",
+    "*proquest.com*pdf*",
+    "*ebscohost.com*contentprovider*",
+    "*ebscohost.com*pdf*",
+    "*jstor.org/stable/pdf/*",
+    "*epubs.siam.org/doi/pdf/*",
     "*downloadpdf*",
     "*article-pdf*",
     "*/doi/pdf/*",
     "*/doi/pdfdirect/*",
+    "*/doi/epdf/*",
+    "*cnki.net*download*",
+    "*cnki.net*dflag=pdf*",
+    "*wanfangdata.com.cn*download*",
+    "*rdfybk.com*download*",
+    "*pishu.com.cn*download*",
+    "*zhizhen.com*download*",
+    "*airitilibrary.cn*download*",
 )
 
 _SUPP_URL_RE = re.compile(
@@ -139,9 +168,9 @@ GENERIC_SAME_TAB_PDF_JS = """
     if (!raw) return '';
     try { return new URL(raw, location.href).href; } catch { return raw; }
   };
-  const badRe = /supp|mmc\\d+|appendix|datasheet|moesm|purchase|buy|rent|subscribe|login|signin|sign-in|shibboleth|epub/i;
-  const goodTextRe = /^(?:download(?:\\s+chapter)?\\s+pdf|view\\s+pdf|full\\s+text\\s+pdf|pdf|全文下载|下载pdf|pdf下载)$/i;
-  const goodHrefRe = /(?:\\/content\\/pdf\\/|\\/doi\\/pdf(?:direct)?\\/|\\/article-pdf\\/|\\/pdfft|downloadpdf|\\.pdf(?:\\?|$))/i;
+  const badRe = /supp|mmc\\d+|appendix|datasheet|moesm|purchase|buy|rent|subscribe|login|signin|sign-in|shibboleth|epub|caj下载/i;
+  const goodTextRe = /^(?:download(?:\\s+(?:chapter|book|article|full\\s+text))?\\s+pdf|view\\s+pdf|pdf\\s+full\\s+text|full\\s+text\\s+pdf|get\\s+pdf|pdf|全文下载|下载pdf|pdf下载|整本下载|分章下载|下载全文|在线阅读pdf)$/i;
+  const goodHrefRe = /(?:\\/content\\/pdf\\/|\\/doi\\/pdf(?:direct)?\\/|\\/article-pdf\\/|\\/articlepdf\\/|\\/chapterpdf\\/|\\/stable\\/pdf\\/|\\/pdfft|downloadpdf|contentprovider|dflag=pdf|\\.pdf(?:\\?|$))/i;
   const controls = [...document.querySelectorAll('a,button,[role="button"]')]
     .filter(visible)
     .map((el) => {
@@ -266,11 +295,11 @@ def extract_pmc_pdf_href(html: str, page_url: str) -> str:
 
 
 def extract_ieee_stamp_url(page_url: str) -> str:
-    """Convert an IEEE Xplore ``/document/<id>`` URL into its PDF viewer ``stamp.jsp`` URL."""
+    """Convert an IEEE Xplore ``/document/<id>`` or ``/book/<id>`` URL into its PDF ``stamp.jsp`` URL."""
     parsed = urlparse(page_url or "")
     if "ieeexplore.ieee.org" not in (parsed.hostname or "").lower():
         return ""
-    m = re.search(r"/document/(\d+)", parsed.path)
+    m = re.search(r"/(?:document|book)/(\d+)", parsed.path)
     if not m:
         return ""
     return f"https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber={m.group(1)}"
@@ -418,12 +447,17 @@ class BrowserPdfCapturer:
         registry: PublisherRegistry | None = None,
         carsi_broker: Any | None = None,
         context_factory: Callable[..., AbstractContextManager[tuple[Any, Any]]] | None = None,
+        sso_navigator: SsoNavigator | None = None,
     ) -> None:
         self.cfg = cfg
         self.browser_pool = browser_pool
         self.registry = registry or default_registry()
         self.carsi_broker = carsi_broker
         self._context_factory = context_factory
+        self.sso_navigator = sso_navigator or SsoNavigator(
+            cfg,
+            bot_challenge_fn=is_bot_challenge_page,
+        )
 
     def _open_context(
         self,
@@ -468,6 +502,106 @@ class BrowserPdfCapturer:
         except Exception:
             pass
 
+    @staticmethod
+    def _resolve_interactive_wait_sec(is_headed: bool, interactive_wait_sec: float | None) -> float:
+        if interactive_wait_sec is not None:
+            return max(0.0, float(interactive_wait_sec))
+        if not is_headed:
+            return 0.0
+        raw = os.environ.get("PAPERPIPE_INTERACTIVE_WAIT_SEC", "").strip()
+        if raw:
+            try:
+                return max(0.0, float(raw))
+            except ValueError:
+                pass
+        return 120.0
+
+    def _try_pdf_strategies(
+        self,
+        *,
+        page: Any,
+        context: Any,
+        interceptor: CdpPdfInterceptor,
+        dest_pdf: Path,
+        channel: str,
+        final_url: str,
+        html: str,
+        analysis: Any,
+        profile: Any,
+        c_doi: str,
+        nav_timeout_ms: int,
+        wait_sec: float,
+        pow_wait_sec: float,
+    ) -> BrowserCaptureResult | None:
+        """Run site-specific & generic same-tab PDF capture strategies; return None if not captured."""
+        host = (urlparse(final_url).hostname or "").lower()
+
+        # --- Strategy 1: ScienceDirect PII-bound same-tab "View PDF" clicker (articles + book chapters) ---
+        if "sciencedirect.com" in host:
+            clicked = None
+            try:
+                clicked = page.evaluate(SCIENCEDIRECT_VIEW_PDF_JS)
+            except Exception as exc:
+                logger.debug("sciencedirect_view_pdf_eval_error: %s", exc)
+            if isinstance(clicked, dict) and (clicked.get("text") or clicked.get("href")):
+                if self._wait_for_capture(page, interceptor, wait_sec):
+                    return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
+                href = str(clicked.get("href") or "")
+                if href and not is_supplementary_pdf_url(href):
+                    try:
+                        page.goto(href, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+                    except Exception:
+                        pass
+                    if self._wait_for_capture(page, interceptor, min(12.0, wait_sec)):
+                        return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
+
+        # --- Strategy 2: PMC AWS JS Proof-of-Work wait ---
+        if "pmc.ncbi.nlm.nih.gov" in host:
+            pmc_pdf = extract_pmc_pdf_href(html, final_url)
+            if pmc_pdf:
+                try:
+                    page.goto(pmc_pdf, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+                except Exception:
+                    pass
+                if self._wait_for_capture(page, interceptor, pow_wait_sec):
+                    return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
+
+        # --- Strategy 3: IEEE Xplore stamp.jsp PDF viewer iframe (articles & IEL/IET eBooks) ---
+        ieee_stamp = extract_ieee_stamp_url(final_url)
+        if ieee_stamp:
+            try:
+                page.goto(ieee_stamp, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+            except Exception:
+                pass
+            if self._wait_for_capture(page, interceptor, wait_sec):
+                return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
+
+        # --- Strategy 4: Generic same-tab PDF button click (articles, books, newspapers, CN fulltext) ---
+        try:
+            clicked = page.evaluate(GENERIC_SAME_TAB_PDF_JS)
+        except Exception:
+            clicked = None
+        if isinstance(clicked, dict) and (clicked.get("text") or clicked.get("href")):
+            if self._wait_for_capture(page, interceptor, min(12.0, wait_sec)):
+                return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
+
+        # --- Strategy 5: Direct navigation to extracted + platform-rewritten PDF links ---
+        candidate_urls: list[str] = []
+        for raw_pdf in [*(analysis.pdf_urls[:4] if analysis else []), *rewrite_platform_pdf_candidates(final_url, c_doi, profile)]:
+            resolved = urljoin(final_url, raw_pdf)
+            if resolved and resolved not in candidate_urls and not is_supplementary_pdf_url(resolved):
+                candidate_urls.append(resolved)
+
+        for resolved in candidate_urls[:4]:
+            try:
+                page.goto(resolved, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+            except Exception:
+                pass
+            if self._wait_for_capture(page, interceptor, min(10.0, wait_sec)):
+                return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
+
+        return None
+
     def capture(
         self,
         paper: PaperRecord,
@@ -480,12 +614,23 @@ class BrowserPdfCapturer:
         wait_sec: float = 18.0,
         pow_wait_sec: float = 20.0,
         extra_cdp_patterns: Sequence[str] = (),
+        auto_sso: bool = True,
+        interactive_wait_sec: float | None = None,
     ) -> BrowserCaptureResult:
-        """Open the article in Chromium, handle site-specific PDF clickers, and intercept PDF bytes."""
+        """Open the article in Chromium, auto-drive CARSI SSO/WAYF if needed, and intercept PDF bytes."""
         c_doi = canonicalize_doi(paper.doi)
         target_url = article_url or paper.url or (f"https://doi.org/{c_doi}" if c_doi else "")
         if not target_url:
             return BrowserCaptureResult(status="failed", detail="missing_article_url_and_doi")
+
+        decision = self.registry.route(
+            doi=c_doi,
+            url=target_url,
+            journal=paper.journal,
+            allow_site_fallback=True,
+        )
+        profile = decision.profile
+        resolved_pub = pub_id or decision.adapter_key or (profile.key if profile and profile.key else "")
 
         proxy = select_proxy_for_url(
             target_url,
@@ -495,6 +640,13 @@ class BrowserPdfCapturer:
         nav_timeout_ms = max(15000, int(self.cfg.browser_timeout_sec * 1000))
 
         with self._open_context(channel, proxy=proxy_cfg, headless=headless) as (context, page):
+            is_headed = (
+                isinstance(context, AttachedContextProxy)
+                or (headless is False)
+                or (headless is None and not self.browser_pool.headless)
+            )
+            human_wait = self._resolve_interactive_wait_sec(is_headed, interactive_wait_sec)
+
             with CdpPdfInterceptor(context, page, extra_patterns=extra_cdp_patterns) as interceptor:
                 try:
                     page.goto(target_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
@@ -509,28 +661,70 @@ class BrowserPdfCapturer:
                 if interceptor.captured:
                     return self._finalize_captured(interceptor, dest_pdf, context, channel, target_url)
 
-                final_url = str(getattr(page, "url", "") or target_url)
-                host = (urlparse(final_url).hostname or "").lower()
-
-                # Wait for JS hydration (ScienceDirect renders #body & View PDF asynchronously)
-                if "sciencedirect.com" in host:
-                    wait_sel = getattr(page, "wait_for_selector", None)
-                    if callable(wait_sel):
-                        try:
-                            wait_sel("#body", state="attached", timeout=8000)
-                        except Exception:
-                            pass
+                def _settle_and_read() -> tuple[str, str, str, str]:
+                    cur = str(getattr(page, "url", "") or target_url)
+                    h = (urlparse(cur).hostname or "").lower()
+                    if "sciencedirect.com" in h:
+                        wait_sel = getattr(page, "wait_for_selector", None)
+                        if callable(wait_sel):
+                            try:
+                                wait_sel("#body", state="attached", timeout=8000)
+                            except Exception:
+                                pass
                     self._wait_for_capture(page, interceptor, min(2.5, wait_sec))
-                else:
-                    self._wait_for_capture(page, interceptor, min(2.5, wait_sec))
+                    cur = str(getattr(page, "url", "") or target_url)
+                    h = (urlparse(cur).hostname or "").lower()
+                    t = str(page.title() or "") if callable(getattr(page, "title", None)) else ""
+                    body_html = str(page.content() or "") if callable(getattr(page, "content", None)) else ""
+                    return cur, h, t, body_html
 
+                final_url, host, title, html = _settle_and_read()
                 if interceptor.captured:
                     return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
 
-                final_url = str(getattr(page, "url", "") or target_url)
-                host = (urlparse(final_url).hostname or "").lower()
-                title = str(page.title() or "") if callable(getattr(page, "title", None)) else ""
-                html = str(page.content() or "") if callable(getattr(page, "content", None)) else ""
+                sso_attempted = False
+
+                def _run_sso_pass() -> BrowserCaptureResult | None:
+                    nonlocal sso_attempted, final_url, host, title, html
+                    sso_attempted = True
+                    sso_out = self.sso_navigator.drive_institutional_login(
+                        page,
+                        article_url=target_url,
+                        profile=profile,
+                        is_headed=is_headed,
+                        interactive_wait_sec=human_wait,
+                        is_ready_fn=lambda _p: bool(interceptor.captured),
+                    )
+                    self._sync_carsi_cookies_readonly(context, channel)
+                    if interceptor.captured:
+                        return self._finalize_captured(interceptor, dest_pdf, context, channel, sso_out.final_url or final_url)
+                    if sso_out.state == "needs_human_auth":
+                        return BrowserCaptureResult(
+                            status="needs_human_auth",
+                            detail=sso_out.detail or "institutional_auth_required",
+                            final_url=sso_out.final_url or final_url,
+                        )
+                    final_url, host, title, html = _settle_and_read()
+                    if interceptor.captured:
+                        return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
+                    return None
+
+                # Gate 1: Immediate bot challenge / IdP login / WAYF chooser
+                if (
+                    is_bot_challenge_page(title, html, final_url)
+                    or is_idp_login_url(final_url, self.sso_navigator.identity)
+                    or is_wayf_or_chooser_url(final_url, profile)
+                ):
+                    if auto_sso:
+                        early = _run_sso_pass()
+                        if early is not None:
+                            return early
+                    elif is_bot_challenge_page(title, html, final_url):
+                        return BrowserCaptureResult(
+                            status="needs_human_auth",
+                            detail="cloudflare_or_bot_challenge",
+                            final_url=final_url,
+                        )
 
                 if is_bot_challenge_page(title, html, final_url):
                     return BrowserCaptureResult(
@@ -539,71 +733,79 @@ class BrowserPdfCapturer:
                         final_url=final_url,
                     )
 
-                analysis = analyze_with_adapter(
-                    html,
-                    final_url,
-                    key=pub_id,
-                    doi=c_doi,
-                    journal=paper.journal,
-                    http_status=200,
-                    registry=self.registry,
-                )
+                def _analyze(cur_html: str, cur_url: str) -> Any:
+                    return analyze_with_adapter(
+                        cur_html,
+                        cur_url,
+                        key=resolved_pub,
+                        doi=c_doi,
+                        journal=paper.journal,
+                        http_status=200,
+                        registry=self.registry,
+                    )
 
-                # --- Strategy 1: ScienceDirect PII-bound same-tab "View PDF" clicker ---
+                analysis = _analyze(html, final_url)
+
+                # Gate 2: Rendered page explicitly asks for institutional sign-in -> drive SSO automatically
+                if (
+                    auto_sso
+                    and not sso_attempted
+                    and analysis.status == "needs_human_auth"
+                    and not has_institution_session_banner(html, self.sso_navigator.identity)
+                ):
+                    sso_res = _run_sso_pass()
+                    if sso_res is not None:
+                        return sso_res
+                    analysis = _analyze(html, final_url)
+
+                # Check no_entitlement / paywall BEFORE triggering unneeded clicks
+                def _is_paywall(cur_html: str, cur_analysis: Any) -> bool:
+                    low = cur_html.lower()
+                    chapter_wall = (
+                        any(m in low for m in ("buy chapter", "buy this chapter", "buy book", "purchase pdf"))
+                        and not any(m in low for m in ("download chapter pdf", "download pdf", "download book pdf", "view pdf"))
+                        and not cur_analysis.pdf_urls
+                    )
+                    return cur_analysis.status == "no_entitlement" or chapter_wall
+
+                # ScienceDirect needs View PDF tried before failing on generic auth markers when entitled
                 if "sciencedirect.com" in host:
-                    clicked = None
-                    try:
-                        clicked = page.evaluate(SCIENCEDIRECT_VIEW_PDF_JS)
-                    except Exception as exc:
-                        logger.debug("sciencedirect_view_pdf_eval_error: %s", exc)
-                    if isinstance(clicked, dict) and (clicked.get("text") or clicked.get("href")):
-                        if self._wait_for_capture(page, interceptor, wait_sec):
-                            return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
-                        href = str(clicked.get("href") or "")
-                        if href and not is_supplementary_pdf_url(href):
-                            try:
-                                page.goto(href, wait_until="domcontentloaded", timeout=nav_timeout_ms)
-                            except Exception:
-                                pass
-                            if self._wait_for_capture(page, interceptor, min(12.0, wait_sec)):
-                                return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
-                    if analysis.status == "no_entitlement":
+                    sd_cap = self._try_pdf_strategies(
+                        page=page,
+                        context=context,
+                        interceptor=interceptor,
+                        dest_pdf=dest_pdf,
+                        channel=channel,
+                        final_url=final_url,
+                        html=html,
+                        analysis=analysis,
+                        profile=profile,
+                        c_doi=c_doi,
+                        nav_timeout_ms=nav_timeout_ms,
+                        wait_sec=wait_sec,
+                        pow_wait_sec=pow_wait_sec,
+                    )
+                    if sd_cap is not None:
+                        return sd_cap
+
+                if _is_paywall(html, analysis):
+                    # If not yet signed in as institution, try SSO once before declaring no_entitlement
+                    if (
+                        auto_sso
+                        and not sso_attempted
+                        and not has_institution_session_banner(html, self.sso_navigator.identity)
+                    ):
+                        sso_res = _run_sso_pass()
+                        if sso_res is not None:
+                            return sso_res
+                        analysis = _analyze(html, final_url)
+                    if _is_paywall(html, analysis):
                         return BrowserCaptureResult(
                             status="no_entitlement",
-                            detail=analysis.reason or "sciencedirect_no_entitlement",
-                            final_url=final_url,
-                        )
-                    if analysis.status == "needs_human_auth":
-                        return BrowserCaptureResult(
-                            status="needs_human_auth",
-                            detail=analysis.reason or "sciencedirect_needs_human_auth",
+                            detail=analysis.reason or "browser_no_entitlement",
                             final_url=final_url,
                         )
 
-                # --- Strategy 2: PMC AWS JS Proof-of-Work wait ---
-                if "pmc.ncbi.nlm.nih.gov" in host:
-                    pmc_pdf = extract_pmc_pdf_href(html, final_url)
-                    if pmc_pdf:
-                        try:
-                            page.goto(pmc_pdf, wait_until="domcontentloaded", timeout=nav_timeout_ms)
-                        except Exception:
-                            pass
-                        if self._wait_for_capture(page, interceptor, pow_wait_sec):
-                            return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
-
-                # --- Honor rendered-DOM entitlement / auth verdicts before generic clicks ---
-                lower_html = html.lower()
-                is_chapter_paywall = (
-                    any(m in lower_html for m in ("buy chapter", "buy this chapter", "buy book"))
-                    and not any(m in lower_html for m in ("download chapter pdf", "download pdf", "download book pdf"))
-                    and not analysis.pdf_urls
-                )
-                if analysis.status == "no_entitlement" or is_chapter_paywall:
-                    return BrowserCaptureResult(
-                        status="no_entitlement",
-                        detail=analysis.reason or "browser_no_entitlement",
-                        final_url=final_url,
-                    )
                 if analysis.status == "needs_human_auth":
                     return BrowserCaptureResult(
                         status="needs_human_auth",
@@ -611,36 +813,59 @@ class BrowserPdfCapturer:
                         final_url=final_url,
                     )
 
-                # --- Strategy 3: IEEE Xplore stamp.jsp PDF viewer iframe ---
-                ieee_stamp = extract_ieee_stamp_url(final_url)
-                if ieee_stamp:
-                    try:
-                        page.goto(ieee_stamp, wait_until="domcontentloaded", timeout=nav_timeout_ms)
-                    except Exception:
-                        pass
-                    if self._wait_for_capture(page, interceptor, wait_sec):
-                        return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
+                # Non-ScienceDirect (or post-SSO ScienceDirect) PDF extraction cascade
+                if "sciencedirect.com" not in host or sso_attempted:
+                    cap = self._try_pdf_strategies(
+                        page=page,
+                        context=context,
+                        interceptor=interceptor,
+                        dest_pdf=dest_pdf,
+                        channel=channel,
+                        final_url=final_url,
+                        html=html,
+                        analysis=analysis,
+                        profile=profile,
+                        c_doi=c_doi,
+                        nav_timeout_ms=nav_timeout_ms,
+                        wait_sec=wait_sec,
+                        pow_wait_sec=pow_wait_sec,
+                    )
+                    if cap is not None:
+                        return cap
 
-                # --- Strategy 4: Generic same-tab PDF button click ---
-                try:
-                    clicked = page.evaluate(GENERIC_SAME_TAB_PDF_JS)
-                except Exception:
-                    clicked = None
-                if isinstance(clicked, dict) and (clicked.get("text") or clicked.get("href")):
-                    if self._wait_for_capture(page, interceptor, min(12.0, wait_sec)):
-                        return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
-
-                # --- Strategy 5: Direct same-tab navigation to extracted PDF links ---
-                for raw_pdf in analysis.pdf_urls[:3]:
-                    resolved = urljoin(final_url, raw_pdf)
-                    if is_supplementary_pdf_url(resolved):
-                        continue
-                    try:
-                        page.goto(resolved, wait_until="domcontentloaded", timeout=nav_timeout_ms)
-                    except Exception:
-                        pass
-                    if self._wait_for_capture(page, interceptor, min(12.0, wait_sec)):
-                        return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
+                # Gate 3: PDF cascade failed on an unauthenticated landing page -> try SSO once & retry PDF
+                if (
+                    auto_sso
+                    and not sso_attempted
+                    and not has_institution_session_banner(html, self.sso_navigator.identity)
+                ):
+                    sso_res = _run_sso_pass()
+                    if sso_res is not None:
+                        return sso_res
+                    analysis = _analyze(html, final_url)
+                    if _is_paywall(html, analysis):
+                        return BrowserCaptureResult(
+                            status="no_entitlement",
+                            detail=analysis.reason or "browser_no_entitlement",
+                            final_url=final_url,
+                        )
+                    cap_retry = self._try_pdf_strategies(
+                        page=page,
+                        context=context,
+                        interceptor=interceptor,
+                        dest_pdf=dest_pdf,
+                        channel=channel,
+                        final_url=final_url,
+                        html=html,
+                        analysis=analysis,
+                        profile=profile,
+                        c_doi=c_doi,
+                        nav_timeout_ms=nav_timeout_ms,
+                        wait_sec=wait_sec,
+                        pow_wait_sec=pow_wait_sec,
+                    )
+                    if cap_retry is not None:
+                        return cap_retry
 
                 self._sync_carsi_cookies_readonly(context, channel)
                 return BrowserCaptureResult(

@@ -24,7 +24,13 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 topic_app = typer.Typer(help="Manage automated research topics.")
+auth_app = typer.Typer(help="Manage institutional CARSI / WebVPN authentication and warm browser sessions.")
+library_app = typer.Typer(help="Inspect Guangxi University Library journals, e-books, newspapers, and CARSI catalogs.")
+upstream_app = typer.Typer(help="Track upstream reference repositories with a strict MIT-only license gate.")
 app.add_typer(topic_app, name="topic")
+app.add_typer(auth_app, name="auth")
+app.add_typer(library_app, name="library")
+app.add_typer(upstream_app, name="upstream")
 
 
 def _svc(home: str | None = None) -> PaperPipeService:
@@ -117,10 +123,14 @@ def cmd_run(
     limit: int = typer.Option(5, "--limit"),
     skip_screening: bool = typer.Option(False, "--skip-screening"),
     export_dir: str = typer.Option("", "--export-dir"),
+    headed: bool = typer.Option(False, "--headed", help="Show browser window and wait in-place for CARSI 2FA/Cloudflare"),
     home: str | None = typer.Option(None, "--home"),
 ) -> None:
     """Run discovery -> screening -> download -> archival for a topic."""
-    svc = _svc(home)
+    cfg = load_config(home)
+    if headed:
+        cfg.browser_headless = False
+    svc = PaperPipeService(cfg)
     sinks = [LocalExportSink(Path(export_dir))] if export_dir else None
     run = svc.run_topic(topic_slug, limit=limit, skip_screening=skip_screening, sinks=sinks)
     typer.echo(json.dumps(run.model_dump(), ensure_ascii=False, indent=2))
@@ -135,13 +145,164 @@ def cmd_fetch(
     title: str = typer.Option("", "--title"),
     oa_url: str = typer.Option("", "--oa-url"),
     force: bool = typer.Option(False, "--force"),
+    headed: bool = typer.Option(False, "--headed", help="Show browser window and wait in-place for CARSI 2FA/Cloudflare"),
     home: str | None = typer.Option(None, "--home"),
 ) -> None:
     """Fetch a single paper by DOI, arXiv ID, or URL."""
-    rec = _svc(home).fetch_single(
+    cfg = load_config(home)
+    if headed:
+        cfg.browser_headless = False
+    rec = PaperPipeService(cfg).fetch_single(
         identifier, topic_slug=topic_slug, title=title, oa_url=oa_url, force=force
     )
     typer.echo(json.dumps(rec.model_dump(), ensure_ascii=False, indent=2))
+
+
+@auth_app.command("status")
+def cmd_auth_status(
+    home: str | None = typer.Option(None, "--home"),
+) -> None:
+    """Inspect CARSI service window, warm Chrome/Ego CDP discovery, persistent profile, and saved cookies."""
+    typer.echo(json.dumps(_svc(home).auth_status(), ensure_ascii=False, indent=2))
+
+
+@auth_app.command("login")
+def cmd_auth_login(
+    channel: str = typer.Option("carsi", "--channel", help="carsi | webvpn"),
+    url: str = typer.Option("", "--url", help="Optional target article or database CARSI entry URL"),
+    publisher: str = typer.Option("carsi", "--publisher", help="Publisher key (e.g. elsevier, acs, springer, cnki)"),
+    timeout: int = typer.Option(180, "--timeout", min=15, max=600),
+    home: str | None = typer.Option(None, "--home"),
+) -> None:
+    """Open visible CARSI or WebVPN Chrome session with automatic GXU WAYF pre-selection."""
+    svc = _svc(home)
+    if channel.strip().lower() == "webvpn":
+        ok = svc.router.webvpn_client.interactive_login(timeout_sec=timeout)
+        typer.echo(json.dumps({"ok": ok, "channel": "webvpn"}, ensure_ascii=False, indent=2))
+        if not ok:
+            raise typer.Exit(1)
+        return
+
+    target = url.strip()
+    if not target and publisher and publisher != "carsi":
+        try:
+            prof = svc.router.publishers.get_profile(publisher)
+            if prof.carsi_entry_url:
+                target = prof.carsi_entry_url
+        except ValueError:
+            pass
+    status = svc.router.carsi_broker.interactive_login(
+        publisher=publisher or "carsi",
+        target_url=target,
+        timeout_sec=timeout,
+    )
+    payload = {
+        "ok": status.status == "valid",
+        "status": status.status,
+        "institution": status.institution,
+        "cookie_count": status.cookie_count,
+        "detail": status.detail,
+        "next_open_at": status.next_open_at,
+    }
+    typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+    if status.status != "valid":
+        raise typer.Exit(1)
+
+
+@auth_app.command("test-carsi")
+def cmd_auth_test_carsi(
+    identifier: str = typer.Argument(..., help="DOI or article URL to test live CARSI browser capture"),
+    headed: bool = typer.Option(True, "--headed/--headless"),
+    home: str | None = typer.Option(None, "--home"),
+) -> None:
+    """Dry-run CARSI browser SSO + CDP PDF capture into staging without mutating the library."""
+    from ..core.models import PaperRecord, canonicalize_doi, make_canonical_id, safe_path_token
+
+    cfg = load_config(home)
+    cfg.browser_headless = not headed
+    svc = PaperPipeService(cfg)
+    raw = identifier.strip()
+    is_url = raw.startswith(("http://", "https://"))
+    doi = "" if is_url else canonicalize_doi(raw)
+    paper = PaperRecord(
+        canonical_id=make_canonical_id(doi=doi, title=raw),
+        doi=doi,
+        url=raw if is_url else f"https://doi.org/{doi}",
+        title=raw,
+    )
+    dest_pdf = cfg.staging_dir / f"test_carsi_{safe_path_token(paper.canonical_id, 48)}.pdf"
+    res = svc.router.browser_capturer.capture(
+        paper,
+        dest_pdf,
+        channel="carsi",
+        article_url=paper.url,
+        headless=not headed,
+    )
+    typer.echo(
+        json.dumps(
+            {
+                "ok": res.status == "archived",
+                "status": res.status,
+                "detail": res.detail,
+                "pdf_bytes": res.pdf_bytes,
+                "pdf_url": res.pdf_url,
+                "final_url": res.final_url,
+                "staged_path": str(dest_pdf) if res.status == "archived" else "",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    if res.status != "archived":
+        raise typer.Exit(1)
+
+
+@library_app.command("gxu")
+def cmd_library_gxu(
+    resource_type: str = typer.Option("all", "--type", help="all | journal | ebook | newspaper | discontinued"),
+    access_mode: str = typer.Option("all", "--access", help="all | carsi | webvpn | oa | campus"),
+    language: str = typer.Option("all", "--lang", help="all | zh | en"),
+) -> None:
+    """List verified Guangxi University Library journals, e-books, newspapers, CARSI entries, and 2026 discontinued notices."""
+    from ..auth.gxu_library import gxu_library_summary, list_gxu_discontinued, list_gxu_resources
+
+    rtype = resource_type.strip().lower()
+    if rtype == "discontinued":
+        items = list_gxu_discontinued()
+        typer.echo(
+            json.dumps(
+                {"summary": gxu_library_summary(), "count": len(items), "discontinued_2026": items},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+    resources = [
+        r.to_dict()
+        for r in list_gxu_resources(
+            resource_type=rtype,
+            access_mode=access_mode,
+            language=language,
+        )
+    ]
+    typer.echo(
+        json.dumps(
+            {"summary": gxu_library_summary(), "count": len(resources), "resources": resources},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+@upstream_app.command("check")
+def cmd_upstream_check(
+    timeout: float = typer.Option(12.0, "--timeout", min=2.0, max=60.0),
+) -> None:
+    """Inspect upstream MIT reference repositories and enforce the MIT-only compliance gate."""
+    from ..ops.upstream import check_upstream_repos
+
+    report = check_upstream_repos(timeout_sec=timeout)
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
 
 
 @app.command("import-v1")

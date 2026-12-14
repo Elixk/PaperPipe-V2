@@ -18,6 +18,8 @@ All incorporated schemas, publisher profiles, federation registries, WebVPN cata
   - `paperpipe/download/publishers/builtin/*.json` — 34 baseline international publisher profiles (`acm`, `acs`, `aha-journals`, `aip`, `ams`, `annual-reviews`, `aps`, `asce`, `bmj`, `copernicus`, `dovepress`, `elsevier`, `frontiers`, `ieee`, `iop`, `jama`, `karger`, `lww`, `mdpi`, `nejm`, `neurology`, `optica`, `oxfordacademic`, `plos`, `pnas`, `royalsocietypublishing`, `rsc`, `sage`, `science`, `springer`, `taylor-francis`, `thieme`, `wiley`, `world-scientific`).
   - `paperpipe/download/publishers/site.py` — generic runtime `SiteProfile` fallback pattern for unconfigured publisher domains.
   - `paperpipe/auth/federations/builtin/*.json` — 7 global academic federation descriptors (`carsi`, `openathens`, `gakunin`, `hkaf`, `kafe`, `sgaf`, `sifulan`).
+  - `paperpipe/auth/browser_pool.py` — `DevToolsActivePort` warm browser discovery, session-cookie snapshot survival across Chromium restarts, and non-destructive CDP attach proxy concepts.
+  - `paperpipe/download/publishers/browser_capture.py` & `sso_navigator.py` — CDP `Fetch.getResponseBody` Response-stage interception, same-tab `target="_self"` PDF clicking, and institutional SSO/WAYF guardrails.
 
 ### 2. `PaperSearch-v0.6.1/src` (MIT License)
 - **Copyright**: Copyright (c) 2026 dr-dumpling
@@ -45,9 +47,17 @@ All incorporated schemas, publisher profiles, federation registries, WebVPN cata
 - **Adapted Assets in `PaperPipe-V2`**:
   - `paperpipe/discovery/metrics.py` — multidisciplinary source routing profiles (biomedicine, chemistry/materials, computer science, agriculture/earth science, economics/social science, physics/math) and conservative deduplication methodology.
 
+### 6. `instsci-v0.2.0` (MIT License)
+- **Copyright**: Copyright (c) 2024-2026 Rimagination / instsci contributors
+- **License**: MIT
+- **Adapted Assets in `PaperPipe-V2`**:
+  - `paperpipe/download/publishers/elsevier_api.py` — Elsevier Retrieval API `FULL XML -> object-eid -> MAIN PDF` route with supplementary and 1-page preview rejection.
+  - `paperpipe/download/oa/racing.py` — OpenAIRE Graph v3 (`https://api.openaire.eu/graph/v3/research-products`) strict DOI + instance-level `accessRight` extraction.
+  - `paperpipe/download/retry_policy.py` — failure-category classification separating transient errors from human-action and no-entitlement states.
+
 ---
 
-## Standard MIT License Text (Applies to All Five Upstream MIT Projects)
+## Standard MIT License Text (Applies to All Six Upstream MIT Projects)
 
 ```text
 Permission is hereby granted, free of charge, to any person obtaining a copy

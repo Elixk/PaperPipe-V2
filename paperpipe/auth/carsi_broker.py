@@ -21,6 +21,7 @@ from .browser_pool import (
     ExclusiveAuthChannelLock,
     IsolatedBrowserPool,
     JsonCookieStore,
+    save_profile_session_cookies,
 )
 from .federations.registry import CarsiSchool, FederationRegistry
 from .proxy import detect_system_proxy, select_proxy_for_url
@@ -378,6 +379,32 @@ class CarsiBroker:
             register_on_failure=True,
         )
 
+    def auth_status(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Return diagnostic summary of CARSI window, warm browser CDP, profile, and cookies."""
+        school = self.resolve_institution()
+        inst_name = school.name if school else self.config.institution.name
+        idp_eid = self.config.institution.idp_entity_id or (school.entity_id if school else "")
+        window = self.check_window(now)
+        pool = self.pool or IsolatedBrowserPool(self.config, lock=self.lock)
+        cdp = pool.resolve_cdp_url()
+        warm_profile = pool.has_warm_profile("carsi")
+        cookies = self.load_session_cookies("carsi")
+        domains = sorted({str(c.get("domain") or "").lstrip(".").lower() for c in cookies if c.get("domain")})
+        return {
+            "institution": inst_name,
+            "idp_entity_id": idp_eid,
+            "ds_url": self.ds_url,
+            "window_allowed": window.allowed,
+            "window_label": window.window_label,
+            "next_open_at": window.next_open_at,
+            "warm_cdp_browser": {"source": cdp[0], "endpoint": cdp[1]} if cdp else None,
+            "warm_persistent_profile": warm_profile,
+            "saved_cookie_count": len(cookies),
+            "saved_cookie_has_carsi_auth": self.has_carsi_auth_cookies(cookies),
+            "saved_cookie_domains": domains[:20],
+            "ready_for_browser_carsi": bool(window.allowed and (cdp is not None or warm_profile or cookies)),
+        }
+
     def interactive_login(
         self,
         *,
@@ -385,8 +412,18 @@ class CarsiBroker:
         target_url: str = "",
         timeout_sec: int = 300,
         now: datetime | None = None,
+        auto_sso: bool = True,
     ) -> CarsiSessionStatus:
-        """Open isolated CARSI Chrome profile to complete interactive SAML/2FA login."""
+        """Open isolated CARSI Chrome profile (or warm CDP browser) to complete SAML/2FA login."""
+        from ..download.publishers.browser_capture import is_bot_challenge_page
+        from ..download.publishers.registry import default_registry
+        from ..download.publishers.sso_navigator import (
+            SsoNavigator,
+            has_institution_session_banner,
+            is_idp_login_url,
+            is_wayf_or_chooser_url,
+        )
+
         school = self.resolve_institution()
         inst_name = school.name if school else self.config.institution.name
         idp_eid = self.config.institution.idp_entity_id or (school.entity_id if school else "")
@@ -404,12 +441,14 @@ class CarsiBroker:
             )
 
         pool = self.pool or IsolatedBrowserPool(self.config, lock=self.lock)
-        start_url = target_url or self.build_wayf_url()
+        start_url = (target_url or "").strip() or self.ds_url.split("?", 1)[0]
         proxy = select_proxy_for_url(
             start_url,
             extra_no_proxy=self.config.cn_no_proxy or DEFAULT_CN_NO_PROXY,
         )
         proxy_cfg = {"server": proxy} if proxy else None
+        nav = SsoNavigator(self.config, bot_challenge_fn=is_bot_challenge_page)
+        profile = default_registry().resolve_by_url(start_url) if target_url else None
 
         with pool.open_channel_context("carsi", headless=False, proxy=proxy_cfg) as (context, page):
             existing = self.load_session_cookies(publisher)
@@ -425,12 +464,46 @@ class CarsiBroker:
                     pass
 
             page.goto(start_url, wait_until="domcontentloaded", timeout=60000)
+            if auto_sso:
+                try:
+                    nav.dismiss_cookie_banners(page)
+                    cur0 = str(getattr(page, "url", "") or "")
+                    if is_wayf_or_chooser_url(cur0, profile):
+                        nav.select_institution_on_wayf(page, profile)
+                    elif target_url and not is_idp_login_url(cur0, nav.identity):
+                        nav.click_sso_entry(page, profile)
+                        cur1 = str(getattr(page, "url", "") or "")
+                        if is_wayf_or_chooser_url(cur1, profile):
+                            nav.select_institution_on_wayf(page, profile)
+                except Exception:
+                    pass
+
             deadline = time.monotonic() + max(5, timeout_sec)
             while time.monotonic() < deadline:
-                cur_url = page.url or ""
+                cur_url = str(getattr(page, "url", "") or "")
+                title = str(page.title() or "") if callable(getattr(page, "title", None)) else ""
+                html = str(page.content() or "") if callable(getattr(page, "content", None)) else ""
                 cookies = context.cookies()
-                if not _looks_like_auth_or_challenge(cur_url) and self.has_carsi_auth_cookies(cookies):
+
+                if is_idp_login_url(cur_url, nav.identity):
+                    nav.try_auto_consent_idp(page)
+                elif auto_sso and is_wayf_or_chooser_url(cur_url, profile) and not is_bot_challenge_page(title, html, cur_url):
+                    nav.select_institution_on_wayf(page, profile)
+
+                on_challenge = is_bot_challenge_page(title, html, cur_url)
+                on_auth_page = _looks_like_auth_or_challenge(cur_url) or is_idp_login_url(cur_url, nav.identity)
+                has_banner = has_institution_session_banner(html, nav.identity)
+                has_cookies = self.has_carsi_auth_cookies(cookies)
+                is_bare_ds = "ds.carsi.edu.cn" in cur_url.lower() and not has_banner
+
+                if not on_challenge and not on_auth_page and not is_bare_ds and (has_cookies or has_banner):
                     saved = self.save_session_cookies(cookies, publisher)
+                    if publisher != "carsi":
+                        self.save_session_cookies(cookies, "carsi")
+                    try:
+                        save_profile_session_cookies(context, pool.get_profile_dir("carsi"))
+                    except Exception:
+                        pass
                     return CarsiSessionStatus(
                         status="valid",
                         allowed=True,
@@ -440,7 +513,7 @@ class CarsiBroker:
                         cookie_count=len(saved),
                         detail="carsi_interactive_login_complete",
                     )
-                time.sleep(2.0)
+                time.sleep(1.5)
 
         task = self.register_challenge(
             publisher=publisher,

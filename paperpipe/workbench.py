@@ -513,7 +513,12 @@ class Workbench:
             return
         url = urlsplit(value)
         if url.scheme in {"http", "https"}:
-            known = svc.router.publishers.resolve_by_url(value)
+            from .auth.gxu_library import find_gxu_discontinued_by_url, resolve_gxu_resource_by_url
+
+            disc = find_gxu_discontinued_by_url(value)
+            if disc is not None and not disc.get("oa_allowed", False):
+                raise TaskError(f"广西大学图书馆已于 2026 年度停订该资源（{disc.get('name', '')}），无法通过机构权限获取。")
+            known = svc.router.publishers.resolve_by_url(value) or resolve_gxu_resource_by_url(value)
             is_preprint_pdf = url.hostname in {"arxiv.org", "export.arxiv.org"} and url.path.startswith("/pdf/")
             if url.username or url.password or url.port not in (None, 443, 80) or (not known and not is_preprint_pdf):
                 raise TaskError("暂不支持这个链接。可以粘贴论文 DOI 或输入标题。")
@@ -537,6 +542,25 @@ class Workbench:
         else:
             body.update(needs_choice=True, alternatives=[self._result(c) for _, c in matches[:5]])
 
+    def _resolve_auth_target_url(self, result: dict[str, Any]) -> str:
+        """Resolve the most direct publisher/article login URL for an item waiting on CARSI auth."""
+        svc = self.service
+        cand = result.get("candidate") or {}
+        url = str(cand.get("url") or "").strip()
+        doi = str(cand.get("doi") or "").strip()
+        ids = {doi, str(result.get("canonical_id") or ""), url} - {""}
+        for task in svc.db.list_auth_tasks(status="pending"):
+            if (task.identifier in ids or task.task_id == result.get("related_auth_id")) and task.action_url:
+                return task.action_url
+        if url:
+            return url
+        if doi:
+            decision = svc.router.publishers.route(doi=doi, allow_site_fallback=True)
+            if decision.profile is not None:
+                return decision.profile.article_url(doi)
+            return f"https://doi.org/{doi}"
+        return ""
+
     def _verify_auth(self, result, action):
         svc = self.service
         router = svc.router
@@ -545,10 +569,19 @@ class Workbench:
                 return router.webvpn_client.interactive_login(timeout_sec=120)
             return router.webvpn_client.is_session_valid(verify_remote=True)
         if action == "login":
-            session = router.carsi_broker.interactive_login(timeout_sec=120)
-        else:
-            session = router.carsi_broker.probe_health(register_on_failure=False)
-        return session.status == "valid"
+            target_url = self._resolve_auth_target_url(result)
+            session = router.carsi_broker.interactive_login(
+                target_url=target_url,
+                timeout_sec=180,
+            )
+            return session.status == "valid"
+        session = router.carsi_broker.probe_health(register_on_failure=False)
+        if session.status == "valid":
+            return True
+        if svc._client is None and router.window_guard.evaluate().allowed:
+            if router.browser_pool.resolve_cdp_url() is not None or router.browser_pool.has_warm_profile("carsi"):
+                return True
+        return False
 
     def _advance(self, body) -> tuple[str, float]:
         if body["kind"] in {"discover", "subscribe"} and not body["plan"]:

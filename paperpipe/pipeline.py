@@ -132,6 +132,12 @@ class PaperPipeService:
             "browser": {
                 "patchright_installed": is_patchright_available(),
                 "chrome_detected": find_chrome_executable() is not None,
+                "warm_cdp_browser": (
+                    {"source": cdp[0], "endpoint": cdp[1]}
+                    if (cdp := self.router.browser_pool.resolve_cdp_url()) is not None
+                    else None
+                ),
+                "carsi_profile_warm": self.router.browser_pool.has_warm_profile("carsi"),
             },
             "proxy": {
                 "read_only": True,
@@ -160,6 +166,20 @@ class PaperPipeService:
                 "api_key_available": bool(self.cfg.llm.resolve_api_key()),
             },
             "stats": self.db.stats(),
+        }
+
+    def auth_status(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Return live CARSI & WebVPN authentication status and discovered warm browsers."""
+        carsi = self.router.carsi_broker.auth_status(now=now)
+        webvpn_valid = self.router.webvpn_client.is_session_valid() if self.cfg.institution.webvpn_enabled else False
+        return {
+            "carsi": carsi,
+            "webvpn": {
+                "enabled": self.cfg.institution.webvpn_enabled,
+                "host": self.cfg.institution.webvpn_host,
+                "session_valid": webvpn_valid,
+            },
+            "active_lock": self.router.lock.active_status(),
         }
 
     def publisher_matrix(self) -> list[dict[str, Any]]:
@@ -327,25 +347,32 @@ class PaperPipeService:
             run.screened_pass_count = len(ready_queue)
 
             sync_failed = 0
-            for rec in ready_queue[:limit]:
-                updated, outcome = self._download_record(rec, now=now, allow_institutional=allow_institutional)
-                if updated.status == "archived":
-                    run.downloaded_count += 1
-                    for sink in sinks or []:
-                        try:
-                            result = sink.push(updated)
-                            if not result.ok:
+            batch_ctx = self.router.browser_session("carsi") if allow_institutional else None
+            if batch_ctx is not None:
+                batch_ctx.__enter__()
+            try:
+                for rec in ready_queue[:limit]:
+                    updated, outcome = self._download_record(rec, now=now, allow_institutional=allow_institutional)
+                    if updated.status == "archived":
+                        run.downloaded_count += 1
+                        for sink in sinks or []:
+                            try:
+                                result = sink.push(updated)
+                                if not result.ok:
+                                    sync_failed += 1
+                                    warnings.append(f"sink_error:{sink.name}:{result.status}")
+                            except Exception as sink_exc:
                                 sync_failed += 1
-                                warnings.append(f"sink_error:{sink.name}:{result.status}")
-                        except Exception as sink_exc:
-                            sync_failed += 1
-                            warnings.append(f"sink_error:{sink.name}:{type(sink_exc).__name__}")
-                elif outcome.status == "needs_human_auth":
-                    run.needs_auth_count += 1
-                elif outcome.status == "deferred_window":
-                    run.deferred_window_count += 1
-                else:
-                    run.failed_count += 1
+                                warnings.append(f"sink_error:{sink.name}:{type(sink_exc).__name__}")
+                    elif outcome.status == "needs_human_auth":
+                        run.needs_auth_count += 1
+                    elif outcome.status == "deferred_window":
+                        run.deferred_window_count += 1
+                    else:
+                        run.failed_count += 1
+            finally:
+                if batch_ctx is not None:
+                    batch_ctx.__exit__(None, None, None)
 
             incomplete = bool(topic.lookback_days and disc_warns)
             run.status = "failed" if sync_failed or (incomplete and not candidates) else "completed"

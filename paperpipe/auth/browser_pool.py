@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -653,14 +654,105 @@ class AttachedContextProxy:
                 pass
 
 
+def default_warm_browser_dirs() -> list[tuple[str, Path]]:
+    """Return candidate everyday Chromium user-data dirs (ego-lite first, then Chrome)."""
+    candidates: list[tuple[str, Path]] = []
+    env_ego = os.environ.get("PAPERPIPE_EGO_USER_DATA_DIR", "").strip()
+    if env_ego:
+        candidates.append(("ego-lite", Path(env_ego).expanduser()))
+    env_chrome = os.environ.get("PAPERPIPE_CHROME_USER_DATA_DIR", "").strip()
+    if env_chrome:
+        candidates.append(("chrome", Path(env_chrome).expanduser()))
+
+    home = Path.home()
+    if sys.platform == "darwin":
+        app_support = home / "Library" / "Application Support"
+        candidates.extend(
+            [
+                ("ego-lite", app_support / "Citro Labs" / "ego lite"),
+                ("chrome", app_support / "Google" / "Chrome"),
+            ]
+        )
+    elif os.name == "nt":
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(home)))
+        candidates.extend(
+            [
+                ("ego-lite", local_app / "Citro Labs" / "ego lite" / "User Data"),
+                ("chrome", local_app / "Google" / "Chrome" / "User Data"),
+                ("edge", local_app / "Microsoft" / "Edge" / "User Data"),
+            ]
+        )
+    else:
+        cfg_root = home / ".config"
+        candidates.extend(
+            [
+                ("ego-lite", cfg_root / "Citro Labs" / "ego lite"),
+                ("chrome", cfg_root / "google-chrome"),
+                ("chromium", cfg_root / "chromium"),
+            ]
+        )
+    deduped: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for label, path in candidates:
+        if path not in seen:
+            seen.add(path)
+            deduped.append((label, path))
+    return deduped
+
+
+def read_devtools_active_port(
+    user_data_dir: str | Path,
+    *,
+    check_reachable: bool = True,
+    timeout_sec: float = 0.25,
+) -> str | None:
+    """Parse Chromium's ``DevToolsActivePort`` into a ``ws://127.0.0.1:<port><path>`` URL.
+
+    Enabled when the user turns on remote debugging once at
+    ``chrome://inspect/#remote-debugging`` (adapted from MIT PaperSearch-v0.6.1/school).
+    """
+    port_file = Path(user_data_dir).expanduser() / "DevToolsActivePort"
+    try:
+        lines = port_file.read_text(encoding="utf-8", errors="ignore").split()
+    except OSError:
+        return None
+    if len(lines) < 2 or not lines[0].isdigit() or not lines[1].startswith("/devtools/"):
+        return None
+    port = int(lines[0])
+    if not (1 <= port <= 65535):
+        return None
+    if check_reachable:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=max(0.05, timeout_sec)):
+                pass
+        except OSError:
+            return None
+    return f"ws://127.0.0.1:{port}{lines[1]}"
+
+
+def discover_warm_browser_cdp_url(
+    *,
+    candidates: list[tuple[str, Path]] | None = None,
+    check_reachable: bool = True,
+) -> tuple[str, str] | None:
+    """Auto-discover a running user browser with remote debugging enabled."""
+    for label, directory in (candidates if candidates is not None else default_warm_browser_dirs()):
+        ws_url = read_devtools_active_port(directory, check_reachable=check_reachable)
+        if ws_url:
+            return label, ws_url
+    return None
+
+
 class IsolatedBrowserPool:
     """Manages physically isolated Patchright+Chrome persistent contexts per channel.
 
-    Supports both:
+    Supports three modes under ``ExclusiveAuthChannelLock``:
     - Dedicated persistent Chrome profiles (with session-cookie survival across restarts,
       bounded profile-release waits, and non-focus-stealing background tabs);
-    - Optional non-destructive CDP attach to an already-running warm user browser
-      via ``cdp_url`` or ``PAPERPIPE_BROWSER_CDP_URL``.
+    - Non-destructive CDP attach to a running warm user browser via explicit ``cdp_url``
+      / ``PAPERPIPE_BROWSER_CDP_URL`` or automatic ``DevToolsActivePort`` discovery;
+    - Reentrant batch ``shared_session(channel)`` so multi-paper downloads reuse a single
+      live Chromium window without restarting Chrome between papers.
     """
 
     def __init__(
@@ -675,6 +767,7 @@ class IsolatedBrowserPool:
         timeout_sec: int | None = None,
         chrome_executable: str | Path | None = None,
         cdp_url: str | None = None,
+        auto_discover_cdp: bool | None = None,
     ) -> None:
         raw_carsi = carsi_profile_dir or (config.carsi_profile_dir if config else None)
         raw_webvpn = webvpn_profile_dir or (config.webvpn_profile_dir if config else None)
@@ -703,8 +796,17 @@ class IsolatedBrowserPool:
         self.chrome_executable = chrome_executable
         env_cdp = os.environ.get("PAPERPIPE_BROWSER_CDP_URL", "").strip()
         self.cdp_url = (cdp_url if cdp_url is not None else env_cdp).strip()
-        # Maps channel -> (pw, context, is_attached, profile_dir)
-        self._active_contexts: dict[str, tuple[Any, Any, bool, Path]] = {}
+        if auto_discover_cdp is None:
+            env_auto = os.environ.get("PAPERPIPE_AUTO_ATTACH_BROWSER", "1").strip().lower()
+            self.auto_discover_cdp = (
+                env_auto not in ("0", "false", "no") and not os.environ.get("PYTEST_CURRENT_TEST")
+            )
+        else:
+            self.auto_discover_cdp = bool(auto_discover_cdp)
+        # Maps channel -> (pw, context, is_attached, profile_dir, effective_headless)
+        self._active_contexts: dict[str, tuple[Any, Any, bool, Path, bool]] = {}
+        self._shared_depth: dict[str, int] = {}
+        self._batch_depth: dict[str, int] = {}
 
     def get_profile_dir(self, channel: Literal["carsi", "webvpn"]) -> Path:
         if channel == "carsi":
@@ -713,9 +815,19 @@ class IsolatedBrowserPool:
             return self.webvpn_profile_dir
         raise ValueError(f"IsolatedBrowserPool only manages 'carsi' or 'webvpn', got {channel!r}")
 
+    def resolve_cdp_url(self) -> tuple[str, str] | None:
+        """Resolve an explicit or auto-discovered warm browser CDP endpoint."""
+        if self.cdp_url:
+            return ("configured", self.cdp_url)
+        if self.auto_discover_cdp:
+            return discover_warm_browser_cdp_url()
+        return None
+
     def has_warm_profile(self, channel: Literal["carsi", "webvpn"]) -> bool:
         """Return True if a warm CDP browser or initialized persistent profile exists."""
-        if self.cdp_url:
+        if channel in self._active_contexts:
+            return True
+        if self.resolve_cdp_url() is not None:
             return True
         profile = self.get_profile_dir(channel)
         return any(
@@ -729,7 +841,7 @@ class IsolatedBrowserPool:
 
     def is_cdp_attached(self, channel: Literal["carsi", "webvpn"]) -> bool:
         entry = self._active_contexts.get(channel)
-        return bool(entry[2]) if entry is not None else bool(self.cdp_url)
+        return bool(entry[2]) if entry is not None else (self.resolve_cdp_url() is not None)
 
     def active_channel_status(self) -> dict[str, Any]:
         return self.lock.active_status()
@@ -754,13 +866,20 @@ class IsolatedBrowserPool:
 
             pw = sync_playwright().start()
 
-            if self.cdp_url:
-                browser = pw.chromium.connect_over_cdp(self.cdp_url)
-                raw_ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-                wrapped = AttachedContextProxy(raw_ctx, browser)
-                page = wrapped.new_page()
-                self._active_contexts[channel] = (pw, wrapped, True, profile_dir)
-                return wrapped, page
+            cdp_resolved = self.resolve_cdp_url()
+            if cdp_resolved is not None:
+                _, endpoint = cdp_resolved
+                try:
+                    browser = pw.chromium.connect_over_cdp(endpoint)
+                    raw_ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+                    wrapped = AttachedContextProxy(raw_ctx, browser)
+                    page = wrapped.new_page()
+                    self._active_contexts[channel] = (pw, wrapped, True, profile_dir, False)
+                    return wrapped, page
+                except Exception:
+                    if self.cdp_url:
+                        raise
+                    # Auto-discovered DevToolsActivePort may have gone stale; fall back cleanly.
 
             wait_for_profile_release(profile_dir)
             effective_headless = self.headless if headless is None else headless
@@ -804,7 +923,7 @@ class IsolatedBrowserPool:
             if not effective_headless:
                 _enable_background_tabs(context)
             page = context.pages[0] if context.pages else context.new_page()
-            self._active_contexts[channel] = (pw, context, False, profile_dir)
+            self._active_contexts[channel] = (pw, context, False, profile_dir, effective_headless)
             return context, page
         except Exception:
             if pw is not None:
@@ -818,7 +937,7 @@ class IsolatedBrowserPool:
     def close_channel(self, channel: Literal["carsi", "webvpn"]) -> None:
         entry = self._active_contexts.pop(channel, None)
         if entry is not None:
-            pw, context, is_attached, profile_dir = entry
+            pw, context, is_attached, profile_dir, _ = entry
             if is_attached:
                 try:
                     context.close_owned_tabs()
@@ -840,6 +959,67 @@ class IsolatedBrowserPool:
         self.lock.release(channel)
 
     @contextmanager
+    def shared_session(
+        self,
+        channel: Literal["carsi", "webvpn"],
+        *,
+        headless: bool | None = None,
+        proxy: dict[str, str] | None = None,
+        args: list[str] | None = None,
+    ) -> Iterator[tuple[Any, Any]]:
+        """Keep one live browser context open across a batch of downloads.
+
+        Nested ``open_channel_context(channel)`` calls reuse this live context and
+        only create/close a fresh temporary tab per paper.
+        """
+        depth = self._shared_depth.get(channel, 0)
+        if depth > 0 and channel in self._active_contexts:
+            self._shared_depth[channel] = depth + 1
+            context = self._active_contexts[channel][1]
+            tab = context.new_page()
+            try:
+                yield context, tab
+            finally:
+                try:
+                    if not tab.is_closed():
+                        tab.close()
+                except Exception:
+                    pass
+                self._shared_depth[channel] = max(0, self._shared_depth.get(channel, 1) - 1)
+            return
+
+        context, page = self.launch_persistent(
+            channel,
+            headless=headless,
+            proxy=proxy,
+            args=args,
+        )
+        self._shared_depth[channel] = 1
+        try:
+            yield context, page
+        finally:
+            self._shared_depth[channel] = 0
+            self.close_channel(channel)
+
+    @contextmanager
+    def batch_session(self, channel: Literal["carsi", "webvpn"]) -> Iterator[None]:
+        """Lazily keep a single browser context alive across a batch of downloads.
+
+        Unlike ``shared_session``, this does NOT launch Chromium upfront — if all
+        items succeed via OA HTTP, zero browsers are opened. Once the first
+        ``open_channel_context(channel)`` launches Chromium, subsequent calls reuse
+        that live context (opening/closing only temporary tabs) until exit.
+        """
+        self._batch_depth[channel] = self._batch_depth.get(channel, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = max(0, self._batch_depth.get(channel, 1) - 1)
+            self._batch_depth[channel] = remaining
+            if remaining == 0 and self._shared_depth.get(channel, 0) == 0 and channel in self._active_contexts:
+                self.close_channel(channel)
+
+    @contextmanager
     def open_channel_context(
         self,
         channel: Literal["carsi", "webvpn"],
@@ -848,7 +1028,24 @@ class IsolatedBrowserPool:
         proxy: dict[str, str] | None = None,
         args: list[str] | None = None,
     ) -> Iterator[tuple[Any, Any]]:
-        """Context manager wrapping ``launch_persistent`` and guaranteed cleanup."""
+        """Context manager wrapping ``launch_persistent`` (or reusing an active ``shared_session`` / ``batch_session``)."""
+        keep_open = self._shared_depth.get(channel, 0) > 0 or self._batch_depth.get(channel, 0) > 0
+        if keep_open and channel in self._active_contexts:
+            entry = self._active_contexts[channel]
+            _, context, is_attached, _, active_headless = entry
+            # Reuse the live shared context whenever it's CDP-attached or already headed, or matches requested mode.
+            if is_attached or (not active_headless) or headless in (None, active_headless):
+                tab = context.new_page()
+                try:
+                    yield context, tab
+                finally:
+                    try:
+                        if not tab.is_closed():
+                            tab.close()
+                    except Exception:
+                        pass
+                return
+
         context, page = self.launch_persistent(
             channel,
             headless=headless,
@@ -858,7 +1055,8 @@ class IsolatedBrowserPool:
         try:
             yield context, page
         finally:
-            self.close_channel(channel)
+            if not keep_open:
+                self.close_channel(channel)
 
 
 class JsonCookieStore:
@@ -952,8 +1150,11 @@ __all__ = [
     "JsonCookieStore",
     "ProfileIsolationError",
     "VALID_AUTH_CHANNELS",
+    "default_warm_browser_dirs",
+    "discover_warm_browser_cdp_url",
     "find_chrome_executable",
     "is_patchright_available",
+    "read_devtools_active_port",
     "restore_profile_session_cookies",
     "save_profile_session_cookies",
     "validate_isolated_profiles",

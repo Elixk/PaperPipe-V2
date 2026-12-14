@@ -406,6 +406,7 @@ def test_multi_topic_cropcanon_targets_json_and_daily_cap(tmp_path):
     (cfg.root_dir / "config").mkdir(parents=True, exist_ok=True)
     binding = tmp_path / "binding.json"
     binding.write_text(json.dumps({"kb": "kb-cane", "key": "secret-cane-key"}), encoding="utf-8")
+    binding.chmod(0o600)
     targets_json = cfg.root_dir / "config" / "cropcanon_targets.json"
     targets_json.write_text(
         json.dumps(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -442,11 +443,13 @@ class CarsiBroker:
 
         pool = self.pool or IsolatedBrowserPool(self.config, lock=self.lock)
         start_url = (target_url or "").strip() or self.ds_url.split("?", 1)[0]
-        proxy = select_proxy_for_url(
-            start_url,
-            extra_no_proxy=self.config.cn_no_proxy or DEFAULT_CN_NO_PROXY,
-        )
-        proxy_cfg = {"server": proxy} if proxy else None
+        explicit_browser_proxy = os.environ.get("PAPERPIPE_BROWSER_PROXY", "").strip()
+        proxy_cfg: dict[str, str] | None = None
+        if explicit_browser_proxy:
+            proxy_cfg = {
+                "server": explicit_browser_proxy,
+                "bypass": self.config.cn_no_proxy or DEFAULT_CN_NO_PROXY,
+            }
         nav = SsoNavigator(self.config, bot_challenge_fn=is_bot_challenge_page)
         profile = default_registry().resolve_by_url(start_url) if target_url else None
 

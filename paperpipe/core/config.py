@@ -225,6 +225,20 @@ class PaperPipeConfig:
         }
 
 
+def default_browser_headless() -> bool:
+    """Default to headed Patchright+Chrome on GUI desktops (matches V1 stealth), headless in pytest/CI."""
+    raw = os.environ.get("PAPERPIPE_BROWSER_HEADLESS", "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    if platform.system() in ("Darwin", "Windows"):
+        return False
+    return not bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
 def load_config(root_override: str | Path | None = None) -> PaperPipeConfig:
     if root_override is not None:
         root_dir = Path(root_override).expanduser().resolve()
@@ -329,6 +343,5 @@ def load_config(root_override: str | Path | None = None) -> PaperPipeConfig:
         unpaywall_email=os.environ.get("PAPERPIPE_EMAIL", "").strip(),
         api_host=os.environ.get("PAPERPIPE_HOST", "127.0.0.1").strip(),
         api_port=int(os.environ.get("PAPERPIPE_PORT", "8765")),
-        browser_headless=os.environ.get("PAPERPIPE_BROWSER_HEADLESS", "1").strip()
-        not in ("0", "false", "False"),
+        browser_headless=default_browser_headless(),
     )

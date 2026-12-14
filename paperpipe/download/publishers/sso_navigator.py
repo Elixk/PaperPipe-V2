@@ -61,6 +61,9 @@ _FEDERATION_MARKERS: tuple[str, ...] = (
 )
 
 _GENERIC_INSTITUTION_INPUT_SELECTORS: tuple[str, ...] = (
+    "input.inst-typeahead-input",
+    'input[aria-label="Search for your Institution"]',
+    'input[aria-label*="Institution" i]',
     "#searchInstitution",
     "#bdd-email",
     "input#autocomplete-input",
@@ -156,6 +159,9 @@ _DISMISS_COOKIE_JS = """
     'button#accept-recommended-btn-handler',
     'button[data-cc-action="accept"]',
     'button.cc-button--accept',
+    'button.cc-btn',
+    'a.cc-btn',
+    'button[aria-label*="close" i][class*="cookie" i]',
   ];
   for (const sel of directSelectors) {
     const el = document.querySelector(sel);
@@ -164,10 +170,10 @@ _DISMISS_COOKIE_JS = """
       return { clicked: sel };
     }
   }
-  const btns = [...document.querySelectorAll('button,a[role="button"]')].filter(visible);
+  const btns = [...document.querySelectorAll('button,a[role="button"],a.cc-btn')].filter(visible);
   for (const el of btns) {
     const t = norm(el.innerText || el.textContent || '');
-    if (/^(accept all cookies|accept cookies|accept all|i accept|got it|同意并继续)$/.test(t)) {
+    if (/^(accept all cookies|accept cookies|accept & close|accept all|i accept|got it|同意并继续|接受并关闭|关闭此同意横幅)$/.test(t)) {
       el.click();
       return { clicked: t };
     }
@@ -489,6 +495,7 @@ def has_institution_session_banner(html: str, identity: InstitutionIdentity) -> 
                 or f"brought to you by {a}" in low
                 or f"欢迎 {a}" in low
                 or f"欢迎您，{a}" in low
+                or ("at-institution" in low and a in low)
             ):
                 return True
     return False
@@ -657,6 +664,40 @@ class SsoNavigator:
             pass
         return False
 
+    def _open_ieee_modal(self, page: Any) -> bool:
+        """Open IEEE Xplore's Angular institutional sign-in modal (MIT PaperSearch-v0.6.1 adapted)."""
+        cur_url = self._safe_url(page)
+        if "ieeexplore.ieee.org" not in (urlparse(cur_url).hostname or "").lower():
+            return False
+        locator_fn = getattr(page, "locator", None)
+        if not callable(locator_fn):
+            return False
+        try:
+            search = locator_fn("input.inst-typeahead-input").first
+            if search.is_visible(timeout=400):
+                return False
+        except Exception:
+            pass
+        try:
+            entry = locator_fn("a.inst-sign-in").first
+            if not entry.is_visible(timeout=1000):
+                return False
+            entry.click(timeout=4000)
+            self._wait_ms(page, 1200)
+        except Exception:
+            return False
+        # SeamlessAccess step inside the IEEE modal ("Access Through Your Institution")
+        try:
+            role_fn = getattr(page, "get_by_role", None)
+            if callable(role_fn):
+                seamless = role_fn("button", name="Access Through Your Institution").first
+                if seamless.is_visible(timeout=2000):
+                    seamless.click(timeout=4000)
+                    self._wait_ms(page, 1200)
+        except Exception:
+            pass
+        return True
+
     def click_sso_entry(self, page: Any, profile: PublisherProfile | None = None) -> dict[str, Any] | None:
         """Find and click the publisher's institutional login entry in the same tab."""
         cur_url = self._safe_url(page)
@@ -665,6 +706,9 @@ class SsoNavigator:
         html = self._safe_html(page)
         if has_institution_session_banner(html, self.identity):
             return None
+
+        if self._open_ieee_modal(page):
+            return {"text": "ieee-institutional-sign-in", "href": cur_url, "score": 200}
 
         markers = list(
             dict.fromkeys(
@@ -710,12 +754,17 @@ class SsoNavigator:
                 inp = locator_fn(sel).first
                 if not inp.is_visible(timeout=500):
                     continue
-                # Safety check: never fill password or email inputs on account forms
+                # Safety check: never fill password inputs on account forms
                 itype = (inp.get_attribute("type") or "").lower()
                 if itype == "password":
                     continue
-                inp.fill(query, timeout=3000)
-                self._wait_ms(page, 900)
+                inp.fill("", timeout=2000)
+                try:
+                    # Keystroke typing triggers Angular/React typeahead widgets (IEEE, Springer, etc.)
+                    inp.type(query, delay=30, timeout=5000)
+                except Exception:
+                    inp.fill(query, timeout=3000)
+                self._wait_ms(page, 1300)
 
                 # First try explicit profile result selectors, then text-matching click
                 clicked_opt = False

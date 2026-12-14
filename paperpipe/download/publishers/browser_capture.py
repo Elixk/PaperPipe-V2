@@ -27,7 +27,6 @@ from typing import Any, Literal
 from urllib.parse import unquote, urljoin, urlparse
 
 from ...auth.browser_pool import AttachedContextProxy, IsolatedBrowserPool
-from ...auth.proxy import select_proxy_for_url
 from ...core.config import DEFAULT_CN_NO_PROXY, PaperPipeConfig
 from ...core.models import PaperRecord, canonicalize_doi
 from ..oa.pdf_guard import check_pdf_bytes, write_validated_pdf
@@ -55,6 +54,7 @@ CDP_PDF_URL_PATTERNS: tuple[str, ...] = (
     "*ieeexplore.ieee.org*/stampPDF/*",
     "*link.springer.com/content/pdf/*",
     "*spj.science.org*/doi/pdf/*",
+    "*pubs.acs.org*/article-pdf/*",
     "*pubs.rsc.org*/articlepdf/*",
     "*pubs.rsc.org*/chapterpdf/*",
     "*iopscience.iop.org*/pdf*",
@@ -588,9 +588,18 @@ class BrowserPdfCapturer:
             if self._wait_for_capture(page, interceptor, min(12.0, wait_sec)):
                 return self._finalize_captured(interceptor, dest_pdf, context, channel, final_url)
 
-        # --- Strategy 5: Direct navigation to extracted + platform-rewritten PDF links ---
+        # --- Strategy 5: Direct navigation to extracted + citation_pdf_url + platform-rewritten PDF links ---
+        meta_pdfs = re.findall(
+            r'<meta[^>]+name=["\']citation_pdf_url["\'][^>]+content=["\']([^"\']+)["\']',
+            html or "",
+            re.I,
+        )
         candidate_urls: list[str] = []
-        for raw_pdf in [*(analysis.pdf_urls[:4] if analysis else []), *rewrite_platform_pdf_candidates(final_url, c_doi, profile)]:
+        for raw_pdf in [
+            *meta_pdfs[:2],
+            *(analysis.pdf_urls[:4] if analysis else []),
+            *rewrite_platform_pdf_candidates(final_url, c_doi, profile),
+        ]:
             resolved = urljoin(final_url, raw_pdf)
             if resolved and resolved not in candidate_urls and not is_supplementary_pdf_url(resolved):
                 candidate_urls.append(resolved)
@@ -635,11 +644,15 @@ class BrowserPdfCapturer:
         profile = decision.profile
         resolved_pub = pub_id or decision.adapter_key or (profile.key if profile and profile.key else "")
 
-        proxy = select_proxy_for_url(
-            target_url,
-            extra_no_proxy=self.cfg.cn_no_proxy or DEFAULT_CN_NO_PROXY,
-        )
-        proxy_cfg = {"server": proxy} if proxy else None
+        # Inherit native OS/FlClash routing by default (matching MIT PaperSearch-v0.6.1/school)
+        # so Chrome respects system PAC & CN direct bypass rules; honor explicit PAPERPIPE_BROWSER_PROXY.
+        explicit_browser_proxy = os.environ.get("PAPERPIPE_BROWSER_PROXY", "").strip()
+        proxy_cfg: dict[str, str] | None = None
+        if explicit_browser_proxy and channel != "webvpn":
+            proxy_cfg = {
+                "server": explicit_browser_proxy,
+                "bypass": self.cfg.cn_no_proxy or DEFAULT_CN_NO_PROXY,
+            }
         nav_timeout_ms = max(15000, int(self.cfg.browser_timeout_sec * 1000))
 
         with self._open_context(channel, proxy=proxy_cfg, headless=headless) as (context, page):
@@ -749,11 +762,16 @@ class BrowserPdfCapturer:
 
                 analysis = _analyze(html, final_url)
 
-                # Gate 2: Rendered page explicitly asks for institutional sign-in -> drive SSO automatically
+                # Gate 2: Rendered page explicitly asks for institutional sign-in (or IEEE modal needed) -> drive SSO
+                needs_ieee_login = (
+                    "ieeexplore.ieee.org" in host
+                    and not has_institution_session_banner(html, self.sso_navigator.identity)
+                    and ("institutional sign in" in html.lower() or "inst-sign-in" in html.lower())
+                )
                 if (
                     auto_sso
                     and not sso_attempted
-                    and analysis.status == "needs_human_auth"
+                    and (analysis.status == "needs_human_auth" or needs_ieee_login)
                     and not has_institution_session_banner(html, self.sso_navigator.identity)
                 ):
                     sso_res = _run_sso_pass()

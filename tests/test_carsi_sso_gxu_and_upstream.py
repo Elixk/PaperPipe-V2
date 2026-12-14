@@ -220,10 +220,11 @@ def test_sso_navigator_identity_guardrails_and_platform_pdf_rewrites(tmp_path: P
     assert pick_institution_query("https://fsso.cnki.net/", "<html>选择学校</html>", identity) == "广西大学"
     assert pick_institution_query("https://wayf.springernature.com/", "<html>Find your institution</html>", identity) == "Guangxi University"
 
-    # Session banner detection
+    # Session banner detection (incl. ACS 2026 Silverchair at-institution dropdown)
     assert has_institution_session_banner("<div>Brought to you by Guangxi University</div>", identity) is True
     assert has_institution_session_banner("<div>Access through Guangxi University</div>", identity) is False
     assert has_institution_session_banner("<div>欢迎来自 广西大学 的机构用户</div>", identity) is True
+    assert has_institution_session_banner('<button class="at-institution">Guangxi University</button>', identity) is True
 
     # Platform PDF rewrites (journals + book chapters + e-books)
     reg = default_registry()

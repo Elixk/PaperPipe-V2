@@ -1,5 +1,7 @@
 # PaperPipe-V2
 
+项目交付与运维文档：[完整开发演进记录](docs/DEVELOPMENT_RECORD.md) · [生产部署与运维手册](docs/ops/OPERATIONS_AND_MAINTENANCE_MANUAL.md) · [运维与台账总索引](docs/ops/README.md) · [上游 MIT 同步门禁](docs/UPSTREAM_SYNC.md)。
+
 接入 CropCanon 新版文件接口：[发送端配置与验收](docs/records/cropcanon-integration.md) · [给 CropCanon agent 的完整提示词](docs/records/cropcanon-agent-prompt.md)。
 
 **PaperPipe-V2** 是纯 Python 3.11+ 单栈、MIT 合规的全能通用学术文献发现、多渠道下载（合法 OA + 全球联邦 SSO/CARSI + 中文学术全栈 + 147 高校 WebVPN/EZProxy）、分级高保真解析与 RAG 标准化归档引擎。

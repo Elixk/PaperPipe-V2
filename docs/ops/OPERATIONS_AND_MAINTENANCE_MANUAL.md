@@ -1,6 +1,6 @@
 # PaperPipe-V2 生产部署、操作与维护手册
 
-> **生效日期**：`2026-12-15` ｜ **线上基线**：`main @ 550aeb3`  
+> **生效日期**：`2026-12-15` ｜ **线上基线**：`main @ 037296f`（主实例已切换接入 CropCanon，旧 `local.paperpipe.cane-daily` 已停用归档）  
 > **配套开发记录**：[`docs/DEVELOPMENT_RECORD.md`](../DEVELOPMENT_RECORD.md) · **上游同步台账**：[`docs/UPSTREAM_SYNC.md`](../UPSTREAM_SYNC.md) · **CropCanon 联调记录**：[`docs/records/cropcanon-integration.md`](../records/cropcanon-integration.md)
 
 ---
@@ -20,8 +20,8 @@
 |  1. local.paperpipe.v2        *:8766 (Aqua)  Web 科研工作台 / REST / MCP |
 |     └─ ~/Documents/rag/PaperPipe-V2/data/ (SQLite FTS5 + 文献库 + 双Profile)
 |  2. local.paperpipe.cropcanon 127.0.0.1:29522 (Aqua) 受控 SSH 转发中继    |
-|  3. local.paperpipe.cane-daily 每300s轮询 (Aqua) 隔离纯OA甘蔗日更采集推送 |
-|     └─ ~/.config/paperpipe-v2/cane-daily/ (0700 独立目录/DB，禁浏览器)    |
+|  3. local.paperpipe.daemon    每300s轮询 (Aqua) 主实例定时采集+CropCanon推送 |
+|     └─ 共享主库 + .daemon.lock + CARSI 07:00-23:00守卫 + 日上限20 + 正文质检 |
 +------------------+-----------------------------------+------------------+
                    | SSH 固定转发 (127.0.0.1:29522)     | HTTPS (Keychain 鉴权)
                    v                                   v
@@ -49,7 +49,7 @@
 |---|---|---|---|
 | **`local.paperpipe.v2`** | `Aqua` / `RunAtLoad` / `KeepAlive`；监听 **`*:8766`** | `.venv/bin/paperpipe serve --host 0.0.0.0 --port 8766 --home ~/Documents/rag/PaperPipe-V2`；加载 `OPENALEX_API_KEY_FILE` | 错误日志：`~/.config/paperpipe-v2/logs/local.paperpipe.v2.err`<br>主数据：`~/Documents/rag/PaperPipe-V2/data/` |
 | **`local.paperpipe.cropcanon`** | `Aqua` / `RunAtLoad` / `KeepAlive`；仅监听 **`127.0.0.1:29522`** | `python3.13 -IB ~/.config/paperpipe-v2/ssh/relay.py`（固定转发至 `linux5:19522`） | 错误日志：`~/.config/paperpipe-v2/logs/local.paperpipe.cropcanon.err`<br>SSH 密钥：`~/.config/paperpipe-v2/ssh/` |
-| **`local.paperpipe.cane-daily`** | `Aqua` / `RunAtLoad` / **`StartInterval=300`**（每 5 分钟） | `.venv/bin/python -IB -m paperpipe.ops.cane_daily`；强制 `PAPERPIPE_BROWSER_FALLBACK=0`、`PAPERPIPE_PARSER_POLICY=local_only`、`PAPERPIPE_REMOTE_PARSER_ENABLED=0` | 标准/错误日志：`~/.config/paperpipe-v2/logs/local.paperpipe.cane-daily.{out,err}`<br>独立主目录（`0700`）：`~/.config/paperpipe-v2/cane-daily/` |
+| **`local.paperpipe.daemon`** | `Aqua` / `RunAtLoad` / **`StartInterval=300`**（每 5 分钟） | `.venv/bin/paperpipe daemon --once --cropcanon --limit 3 --home ~/Documents/rag/PaperPipe-V2`；读取 `config/cropcanon_targets.json`，受 `.daemon.lock`、CARSI 窗守卫与 `daily_cap=20` 保护 | 标准/错误日志：`~/.config/paperpipe-v2/logs/local.paperpipe.daemon.{out,err}`<br>共享主数据：`~/Documents/rag/PaperPipe-V2/data/` |
 
 ### 1.3 数据目录、配置与密钥存放边界（实测盘点 `2026-12-15`）
 
@@ -62,7 +62,8 @@
 | `~/Documents/rag/PaperPipe-V2/config/llm.json` | 非敏感配置文件 | 存放 `<LLM_BASE_URL>`、`model`、`keychain_service`（严禁写入明文 API Key） |
 | macOS Keychain（`paper-download-llm-api-key`） | 加密凭据 | 主工作台 LLM API Key（代码亦支持环境变量 `AI_API_KEY` / `PAPERPIPE_API_KEY`） |
 | `~/.config/paperpipe-v2/openalex.key` | `0600` 受限文件 | OpenAlex API Key（供 `v2` 与 `cane-daily` 提升发现与 Content 配额） |
-| `~/.config/paperpipe-v2/cane-daily/` | `71 MiB`（17 篇 OA 归档、15 篇 `ready`） | 严格隔离的纯 OA 甘蔗库；含 `binding.json`（目标 KB ID 与单库接收 Key，`0600`） |
+| `~/Documents/rag/PaperPipe-V2/config/cropcanon_targets.json` | `0600` 多库映射 | 绑定 `topic_slug -> kb_id`（只读引用 `binding.json` 中的 `key`、`allow_institutional: true`、`daily_cap: 20`、`verify_body: true`） |
+| `~/.config/paperpipe-v2/cane-daily/` | `71 MiB`（历史只读备份） | 已退役旧 `cane-daily` 的历史库与 `binding.json` 凭据源文件（`0600`），保留勿删 |
 | `~/.config/paperpipe-v2/backups/` | 历史切换备份 | 保留升级前快照（含 `before-c9d4a1b/` 数据库与旧代码备份） |
 
 ### 1.4 严禁触碰的共存禁区与安全红线
@@ -141,7 +142,7 @@ PAPERPIPE_HOME=~/Documents/rag/PaperPipe-V2 uv run paperpipe mcp
 ```bash
 # 在 mac2 执行只读全量巡检（不修改任何服务或代理）
 echo "=== 1. LaunchAgents 状态 ==="
-for svc in local.paperpipe.v2 local.paperpipe.cropcanon local.paperpipe.cane-daily; do
+for svc in local.paperpipe.v2 local.paperpipe.cropcanon local.paperpipe.daemon; do
   launchctl print "gui/$(id -u)/$svc" 2>&1 | grep -E "state =|pid =|last exit code =" | sed "s/^/[$svc] /"
 done
 
@@ -152,8 +153,8 @@ echo "=== 3. V2 HTTP 接口体检 ==="
 curl -sS http://127.0.0.1:8766/api/health; echo ""
 curl -sS http://127.0.0.1:8766/api/auth/status; echo ""
 
-echo "=== 4. cane-daily 最新 5 条运行记录与错误日志体积 ==="
-tail -n 5 ~/.config/paperpipe-v2/logs/local.paperpipe.cane-daily.out
+echo "=== 4. 主实例 daemon 最新运行记录与错误日志体积 ==="
+tail -n 40 ~/.config/paperpipe-v2/logs/local.paperpipe.daemon.out
 ls -lh ~/.config/paperpipe-v2/logs/local.paperpipe.*.err
 ```
 
@@ -168,26 +169,26 @@ launchctl kickstart -k "gui/$(id -u)/local.paperpipe.v2"
 # 安全热重启 CropCanon SSH 转发中继（127.0.0.1:29522）
 launchctl kickstart -k "gui/$(id -u)/local.paperpipe.cropcanon"
 
-# 手动立即触发一轮 cane-daily 轮询（受 poll.lock 保护不会并发冲突）
-launchctl kickstart "gui/$(id -u)/local.paperpipe.cane-daily"
+# 手动立即触发一轮主实例 daemon 轮询（受 .daemon.lock 保护不会并发冲突）
+launchctl kickstart "gui/$(id -u)/local.paperpipe.daemon"
 
 # 停用某项 LaunchAgent（如需临时下线，不删除 plist 文件）
-# launchctl bootout "gui/$(id -u)/local.paperpipe.cane-daily"
+# launchctl bootout "gui/$(id -u)/local.paperpipe.daemon"
 # 重新加载：
-# launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.paperpipe.cane-daily.plist
+# launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.paperpipe.daemon.plist
 ```
 
-### 3.3 `cane-daily` 每日 OA 推送暂停与恢复
+### 3.3 主实例 CropCanon 推送暂停与恢复
 
-`paperpipe.ops.cane_daily` 内置无停机控制开关，支持在不中断本地 OA 采集的情况下暂停向 `CropCanon` 投递：
+主实例 `CropCanonFileSink` 支持无停机控制开关（在不中断本地文献采集与已上传回读 `GET` 的前提下暂停新文件 `POST`）：
 
 ```bash
-# 暂停向 CropCanon 推送（本地 OA 发现与归档仍照常运行，日志返回 delivery_paused=true）
-touch ~/.config/paperpipe-v2/cane-daily/send.paused
+# 暂停向 CropCanon 推送新 PDF（本地采集与已上传回读照常运行）
+touch ~/Documents/rag/PaperPipe-V2/data/.cropcanon_send.paused
 
-# 恢复向 CropCanon 推送（留痕重命名而非硬删）
-mv ~/.config/paperpipe-v2/cane-daily/send.paused \
-   ~/.config/paperpipe-v2/cane-daily/send.resumed-$(date +%Y%m%dT%H%M%S)
+# 恢复向 CropCanon 推送（移走标记文件或重命名留痕）
+mv ~/Documents/rag/PaperPipe-V2/data/.cropcanon_send.paused \
+   ~/Documents/rag/PaperPipe-V2/data/.cropcanon_send.resumed-$(date +%Y%m%dT%H%M%S)
 ```
 
 ### 3.4 凭据轮换与可选密钥配置

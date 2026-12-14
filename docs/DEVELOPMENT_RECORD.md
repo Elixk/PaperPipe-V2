@@ -1,6 +1,6 @@
 # PaperPipe-V2 完整开发演进与交付记录文档
 
-> **文档日期**：`2026-12-15` ｜ **代码基线**：`main @ 550aeb3`（已同步至 GitHub 远端与 `mac2` 线上运行机）  
+> **文档日期**：`2026-12-15` ｜ **代码基线**：`main @ 037296f`（主实例已切换接入 CropCanon 并同步至 `mac2`）  
 > **目标读众**：接手项目的研发、运维与科研团队成员  
 > **配套手册**：[`docs/ops/OPERATIONS_AND_MAINTENANCE_MANUAL.md`](ops/OPERATIONS_AND_MAINTENANCE_MANUAL.md) · [`docs/ops/README.md`](ops/README.md) · [`docs/UPSTREAM_SYNC.md`](UPSTREAM_SYNC.md)
 
@@ -57,14 +57,13 @@
 - 为 ScienceDirect 引入 PII 绑定的同标签页 `View PDF` 点击器（排除右侧推荐栏与 `mmc*` 补充材料），并增加 PyMuPDF 首页正文校验以剔除独立补充材料 PDF。
 - 引入 `.paperpipe_session_cookies.json` 18 小时会话 Cookie 跨重启持久化与非破坏性 `AttachedContextProxy`（仅关闭自建标签页，不修改用户原有标签与 Cookie）。
 
-### 2.3 阶段三：CropCanon 独立隔离式每日 OA 推送栈（`c9d4a1b` → `cd93ae6`）
+### 2.3 阶段三：CropCanon 接入与主实例统一日更推送栈（`c9d4a1b` → `cd93ae6` → `037296f`）
 
-- 构建专用运维模块 [`paperpipe/ops/cane_daily.py`](../paperpipe/ops/cane_daily.py) 与独立接收回环中继（`local.paperpipe.cropcanon`，`127.0.0.1:29522` → `linux5:19522`），详见验收记录 [`docs/records/cropcanon-integration.md`](records/cropcanon-integration.md)。
-- **严格隔离与防污染设计**：
-  - 独立主目录 `~/.config/paperpipe-v2/cane-daily`（权限 `0700`、`flock` 互斥锁 `poll.lock`），不触碰主工作台 34 篇文献库；
-  - 强制纯 OA 策略（`PAPERPIPE_BROWSER_FALLBACK=0`、`allow_institutional=False`、`cropcanon_allow_institutional=False`、`PAPERPIPE_PARSER_POLICY=local_only`），绝不推送机构受限文献；
-  - `body_status()` 强校验论文标题与 DOI 落入前两页正文、页数 `>= 2`、自动拦截预印本/接收稿（`nonfinal_version`）与独立补充材料；
-  - 增加 OpenAlex Content 与已发表仓库副本回退、北京时间按日 `CAP=20` 跨重启配额控制、`ReceiverTransport` 解决 SSH 中继 EOF 挂起问题，以及 `send.paused` 标记支持“停发 CropCanon 但保持本地 OA 采集”。
+- 早期通过独立隔离模块 [`paperpipe/ops/cane_daily.py`](../paperpipe/ops/cane_daily.py) 验证了 `mac2` → `linux5` 受控 SSH 隧道（`local.paperpipe.cropcanon`，`127.0.0.1:29522` → `linux5:19522`）纯 OA 推送闭环（详见 [`docs/records/cropcanon-integration.md`](records/cropcanon-integration.md)）。
+- 现已完成**主 `PaperPipe-V2` 实例正式对接与平滑切流（`0661a6f` → `037296f`）**：
+  - 在 [`models.py`](../paperpipe/core/models.py)、[`db.py`](../paperpipe/core/db.py) 与 [`cropcanon_files.py`](../paperpipe/sinks/cropcanon_files.py) 统一了 `download_channel` 白名单（公开合法通道：`oa:*` / `scansci:*` / `chrome_oa` / `direct` / `enriched_oa`；受控机构通道：`carsi` / `carsi:*` / `webvpn` / `webvpn:*` / `ezproxy` / `ezproxy:*` / `institutional:*`）；
+  - 新增 `config/cropcanon_targets.json` 多 Topic → 多知识库映射（只读引用 `0600` 密钥文件，零明文入库）、SQLite `cropcanon_daily_budget` 北京时间自然日上传上限（`CAP=20` 跨重启持久化）、`verify_cropcanon_pdf_body()` 终稿正文质检（拦截封面页/预印本/补充材料/非主题 PDF）及 `_LoopbackJsonTransport`（强制 `Accept-Encoding: identity` 防止回环隧道 EOF 挂起）；
+  - `PaperPipeDaemon` 支持多目标 CropCanon 推送、跨进程非阻塞锁 `.daemon.lock` 与 `CarsiWindowGuard` 协同（`07:00–23:00 CST` 跑 OA + CARSI，夜间仅跑 OA 与回传并自动延后付费篇次日 07:00 续抓）；`mac2` 已由 **`local.paperpipe.daemon`**（Aqua / 每 300s）正式接管并安全卸载归档旧版 `local.paperpipe.cane-daily`。
 
 ### 2.4 阶段四：广西大学全类资源整合、MIT 上游吸收与 CARSI 体验对齐 V1（`c072d57` → `550aeb3`）
 
@@ -120,7 +119,7 @@
 | 专项 + 真实浏览器 E2E | Windows 本地（Chromium） | **23 passed**（56.60s，含自动 SSO/WAYF 选广西大学 + Shibboleth 确认 + CDP 204 截获全链路） |
 | 全量离线回归 | Windows 本地 | **167 passed, 1 skipped, 7 deselected**（99.17s） |
 | 专项 + 真实 Chrome E2E | `mac2` ARM64（macOS 26.4.1 / Chrome 158） | **23 passed**（24.76s） |
-| 全量离线回归 | `mac2` ARM64 | **168 passed, 7 deselected**（14.80s） |
+| 全量离线回归 | `mac2` ARM64 | **172 passed, 7 deselected**（15.00s） |
 | 上游许可证门禁实网检查 | `paperpipe upstream check` | `MIT_ONLY_STRICT`：**3 仓 `ALLOWED_MIT`**、**1 仓 `BLOCKED_LICENSE`**（`PaperSearch v0.9.4`）、**1 仓 `REVIEW_LICENSE_REQUIRED`**（`paper-feed`） |
 
 ### 4.2 `mac2` 真机广西大学 CARSI 跨站实测与生产实况
@@ -133,7 +132,7 @@
 | **人大复印报刊资料** | `rdfybk.com` | **0 点击免密登录**（自动填校 + 自动放行「信息发布」属性页） |
 | **超星发现 / 汇雅电子书** | `fsso.zhizhen.com` | **0 点击免密登录** |
 | **中文核心期刊采编直采** | 《智慧农业(中英文)》玛格泰克模板 | 12 页合法 PDF（2.07 MB）→ **24,601 字符中文 Markdown（0 个 `\ufffd` 乱码）** |
-| **`cane-daily` 隔离纯 OA 日更栈** | `local.paperpipe.cane-daily`（每 300s 轮询） | 实时运行正常：累计 **17 篇** OA 甘蔗归档、**15 篇**状态 `ready` 已推送至 CropCanon、2 篇重复/质检隔离、`0B` 错误日志；2026-12-15 `00:10 CST` 已自动拉取新论文 1 篇 |
+| **主实例 CropCanon 自动推送与切流** | `local.paperpipe.daemon`（`cane-daily` → `51ed73b6-...`） | 新入库甘蔗论文 `10.5281/zenodo.25044938`（`oa:zenodo_oa`，`sha256` 前 12 位 `151b9858b7fd`）首次 `HTTP 200` → 12 秒回读 **`ready`**（`doc_id: 20f94e43-c83d-40c8-b60f-5d31e8d37aea`）→ 重放 `HTTP 409 duplicate_file`（同 ID 且 `created_at` 不变）→ CropCanon `hybrid-search` 直接命中；`CarsiWindowGuard` 实测窗外延后付费篇至 07:00 CST；旧 `local.paperpipe.cane-daily` 已停用归档 |
 | **主工作台服务（`mac2:8766`）** | `local.paperpipe.v2`（Aqua LaunchAgent） | `HTTP 200`，`total_papers: 34`（全部 `archived`，`data/library` 232 MiB），`pending_auth_tasks: 0`，`api_key_available: true` |
 
 ---

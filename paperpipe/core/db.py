@@ -23,6 +23,7 @@ from .models import (
     TopicCreate,
     canonicalize_arxiv_id,
     canonicalize_doi,
+    is_approved_delivery_channel,
     is_chinese_text,
     utc_now_iso,
 )
@@ -176,6 +177,15 @@ CREATE TABLE IF NOT EXISTS journal_metrics_cache (
     metrics_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS cropcanon_daily_budget (
+    day_cst TEXT NOT NULL,
+    kb_id TEXT NOT NULL,
+    canonical_id TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL DEFAULT '',
+    reserved_at TEXT NOT NULL,
+    PRIMARY KEY (day_cst, kb_id, canonical_id)
+);
 """
 
 FTS_SQL = """
@@ -201,6 +211,7 @@ class PaperPipeDB:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
         try:
             with conn:
                 yield conn
@@ -971,9 +982,18 @@ class PaperPipeDB:
                    ON s.canonical_id=p.canonical_id AND s.sink_name=?
                    WHERE p.topic_slug=? AND p.status='archived'
                      AND (NOT ? OR (s.remote_document_id<>'' AND s.content_sha256=p.sha256))
-                     AND (p.download_channel GLOB 'oa:*' OR (? AND (
-                          p.download_channel GLOB 'carsi:*' OR p.download_channel GLOB 'webvpn:*'
-                          OR p.download_channel GLOB 'ezproxy:*')))
+                     AND (
+                          p.download_channel GLOB 'oa:*'
+                          OR p.download_channel GLOB 'scansci:*'
+                          OR p.download_channel IN ('chrome_oa', 'direct', 'enriched_oa')
+                          OR (? AND (
+                               p.download_channel GLOB 'carsi:*'
+                               OR p.download_channel GLOB 'webvpn:*'
+                               OR p.download_channel GLOB 'ezproxy:*'
+                               OR p.download_channel GLOB 'institutional:*'
+                               OR p.download_channel IN ('carsi', 'webvpn', 'ezproxy')
+                          ))
+                     )
                      AND NOT EXISTS (SELECT 1 FROM sync_records cooldown
                          WHERE cooldown.sink_name=? AND cooldown.detail IN ('http_429','http_503')
                            AND cooldown.retry_at>?)
@@ -985,7 +1005,62 @@ class PaperPipeDB:
                             p.canonical_id LIMIT ?""",
                 (sink, topic, readback_only, allow_institutional, sink, now, now, retry_failed, limit),
             ).fetchall()
-        return [self._row_to_paper(row) for row in rows]
+        return [
+            p
+            for p in (self._row_to_paper(row) for row in rows)
+            if is_approved_delivery_channel(p.download_channel, allow_institutional=allow_institutional)
+        ]
+
+    def daily_delivery_usage(self, day_cst: str, kb_id: str, cap: int) -> dict[str, Any]:
+        """Return Beijing-day CropCanon upload budget usage for one knowledge base."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM cropcanon_daily_budget WHERE day_cst=? AND kb_id=?",
+                (day_cst, kb_id),
+            ).fetchone()
+            used = int(row[0] if row else 0)
+        eff_cap = max(0, int(cap))
+        return {
+            "day": day_cst,
+            "kb_id": kb_id,
+            "cap": eff_cap,
+            "used": used,
+            "remaining": max(0, eff_cap - used) if eff_cap > 0 else -1,
+        }
+
+    def reserve_daily_delivery_budget(
+        self,
+        day_cst: str,
+        kb_id: str,
+        canonical_id: str,
+        content_sha256: str,
+        cap: int,
+    ) -> bool:
+        """Atomically reserve one Beijing-day upload slot (idempotent per paper/day/KB)."""
+        if cap <= 0:
+            return True
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT 1 FROM cropcanon_daily_budget WHERE day_cst=? AND kb_id=? AND canonical_id=?",
+                (day_cst, kb_id, canonical_id),
+            ).fetchone()
+            if existing:
+                return True
+            used = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM cropcanon_daily_budget WHERE day_cst=? AND kb_id=?",
+                    (day_cst, kb_id),
+                ).fetchone()[0]
+            )
+            if used >= cap:
+                return False
+            conn.execute(
+                """INSERT INTO cropcanon_daily_budget (day_cst, kb_id, canonical_id, content_sha256, reserved_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (day_cst, kb_id, canonical_id, content_sha256, utc_now_iso()),
+            )
+            return True
 
     def claim_delivery(self, rec: SyncRecord, now: int, retry_failed: bool) -> tuple[SyncRecord, bool]:
         """Reserve one transfer across CLI and daemon processes. Never hold SQLite during HTTP."""

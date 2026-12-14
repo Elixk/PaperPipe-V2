@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import signal
 import threading
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -63,6 +66,7 @@ class DaemonTickReport(BaseModel):
     """Structured summary of one deterministic daemon polling tick."""
 
     ok: bool = True
+    skipped_locked: bool = False
     timestamp: str
     carsi_window: dict[str, Any]
     oa_rss_screening_allowed: bool = True
@@ -76,8 +80,54 @@ class DaemonTickReport(BaseModel):
     deferred_resumed: list[str] = Field(default_factory=list)
     runs: list[dict[str, Any]] = Field(default_factory=list)
     deliveries: list[dict[str, Any]] = Field(default_factory=list)
+    cropcanon_budget: list[dict[str, Any]] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     stats: dict[str, Any] = Field(default_factory=dict)
+
+
+@contextmanager
+def _try_nonblocking_file_lock(lock_path: Path | None) -> Iterator[bool]:
+    """Acquire an advisory non-blocking OS file lock across CLI/daemon processes."""
+    if lock_path is None:
+        yield True
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                acquired = True
+            except OSError:
+                acquired = False
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except OSError:
+                acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 DiscoverFn = Callable[[Topic], Sequence[CandidatePaper]]
@@ -107,7 +157,8 @@ class PaperPipeDaemon:
         carsi_download_fn: DownloadFn | None = None,
         sinks: list[BaseSink] | None = None,
         service: Any = None,
-        cropcanon: CropCanonFileSink | None = None,
+        cropcanon: CropCanonFileSink | Sequence[CropCanonFileSink] | None = None,
+        lock_path: Path | None = None,
     ) -> None:
         self.db = db
         self.cfg = cfg
@@ -121,7 +172,14 @@ class PaperPipeDaemon:
         self.carsi_download_fn = carsi_download_fn
         self.sinks = list(sinks or [])
         self.service = service
-        self.cropcanon = cropcanon
+        if cropcanon is None:
+            self.cropcanon_sinks: list[CropCanonFileSink] = []
+        elif isinstance(cropcanon, CropCanonFileSink):
+            self.cropcanon_sinks = [cropcanon]
+        else:
+            self.cropcanon_sinks = list(cropcanon)
+        self.cropcanon: CropCanonFileSink | None = self.cropcanon_sinks[0] if self.cropcanon_sinks else None
+        self.lock_path = lock_path
 
     def _get_last_topic_run(self, topic_slug: str) -> RunRecord | None:
         for run in self.db.list_runs(limit=500):
@@ -148,6 +206,35 @@ class PaperPipeDaemon:
         limit: int | None = None,
     ) -> DaemonTickReport:
         """Execute a single polling cycle deterministically for the given timestamp."""
+        with _try_nonblocking_file_lock(self.lock_path) as acquired:
+            if not acquired:
+                win_status = self.guard.evaluate(now)
+                carsi_status = self.guard.can_run_task("carsi", now)
+                return DaemonTickReport(
+                    ok=True,
+                    skipped_locked=True,
+                    timestamp=now.isoformat() if now is not None else utc_now_iso(),
+                    carsi_window={
+                        "allowed": win_status.allowed,
+                        "current_local_time": win_status.current_local_time,
+                        "window_label": win_status.window_label,
+                        "timezone_name": win_status.timezone_name,
+                        "next_open_at": win_status.next_open_at,
+                        "reason": win_status.reason,
+                    },
+                    oa_rss_screening_allowed=True,
+                    carsi_allowed=carsi_status.allowed,
+                    stats=self.db.stats(),
+                )
+            return self._tick_locked(now=now, force_all=force_all, limit=limit)
+
+    def _tick_locked(
+        self,
+        *,
+        now: datetime | None = None,
+        force_all: bool = False,
+        limit: int | None = None,
+    ) -> DaemonTickReport:
         eff_limit = self.download_limit if limit is None else max(0, int(limit))
         win_status = self.guard.evaluate(now)
         oa_status = self.guard.can_run_task("oa", now)
@@ -155,8 +242,9 @@ class PaperPipeDaemon:
         carsi_open = carsi_status.allowed
 
         topics = self.db.list_topics(enabled_only=True)
-        if self.cropcanon:
-            topics = [topic for topic in topics if topic.slug == self.cropcanon.topic]
+        cropcanon_by_topic = {s.topic: s for s in self.cropcanon_sinks}
+        if cropcanon_by_topic:
+            topics = [topic for topic in topics if topic.slug in cropcanon_by_topic]
         due_topics = [t for t in topics if force_all or self.is_topic_due(t, now=now)]
         due_slugs = [t.slug for t in due_topics]
 
@@ -170,6 +258,7 @@ class PaperPipeDaemon:
 
         if self.service is not None and hasattr(self.service, "run_topic"):
             for topic in due_topics:
+                bound_sink = cropcanon_by_topic.get(topic.slug)
                 try:
                     run = self.service.run_topic(
                         topic.slug,
@@ -177,7 +266,7 @@ class PaperPipeDaemon:
                         trigger="daemon",
                         sinks=self.sinks,
                         now=now,
-                        **({"allow_institutional": self.cropcanon.institutional} if self.cropcanon else {}),
+                        **({"allow_institutional": bound_sink.institutional} if bound_sink else {}),
                     )
                     executed_topics.append(topic.slug)
                     runs_summary.append(run.model_dump())
@@ -188,20 +277,27 @@ class PaperPipeDaemon:
                 except (RuntimeError, ValueError, TypeError, KeyError, OSError, httpx.HTTPError) as exc:
                     errors.append(f"topic:{topic.slug}: {exc}")
 
-            if self.cropcanon and topics and not due_topics:
+            due_set = set(due_slugs)
+            for bound_sink in self.cropcanon_sinks:
+                if bound_sink.topic in due_set or not any(t.slug == bound_sink.topic for t in topics):
+                    continue
                 try:
                     resumed = self.service.resume_topic_downloads(
-                        self.cropcanon.topic, limit=eff_limit, now=now,
-                        allow_institutional=self.cropcanon.institutional,
+                        bound_sink.topic,
+                        limit=eff_limit,
+                        now=now,
+                        allow_institutional=bound_sink.institutional,
                     )
                     for record in resumed:
                         if record.status == "archived":
                             deferred_resumed.append(record.canonical_id)
+                        elif record.status == "deferred_window":
+                            carsi_deferred.append(record.canonical_id)
                         elif record.status == "failed":
                             errors.append(f"download:{record.canonical_id}:{record.error_code}")
                 except (RuntimeError, ValueError, TypeError, KeyError, OSError, httpx.HTTPError) as exc:
-                    errors.append(f"resume_topic_downloads:{type(exc).__name__}")
-            if carsi_open and hasattr(self.service, "process_deferred") and not self.cropcanon:
+                    errors.append(f"resume_topic_downloads:{bound_sink.topic}:{type(exc).__name__}")
+            if carsi_open and hasattr(self.service, "process_deferred") and not self.cropcanon_sinks:
                 try:
                     resumed = self.service.process_deferred(limit=eff_limit, sinks=self.sinks, now=now)
                     for item in resumed or []:
@@ -357,17 +453,22 @@ class PaperPipeDaemon:
                         self._push_sinks(dp.canonical_id)
 
         deliveries = []
-        if self.cropcanon:
+        budget_reports = []
+        eff_ts = int(_to_utc(now).timestamp()) if now else None
+        for cc_sink in self.cropcanon_sinks:
             # Poll after restarts and in between discovery runs; accepted documents only need GET.
             try:
-                for item in self.cropcanon.drain(limit=eff_limit, now=int(_to_utc(now).timestamp()) if now else None):
+                for item in cc_sink.drain(limit=eff_limit, now=eff_ts):
                     deliveries.append(item.model_dump())
-                    if not item.ok:
+                    if not item.ok and item.detail not in {"daily_limit", "delivery_paused"}:
                         errors.append(f"cropcanon:{item.canonical_id}:{item.detail}")
+                if cc_sink.daily_cap > 0:
+                    budget_reports.append({"topic": cc_sink.topic, **cc_sink.budget_usage(eff_ts)})
             except (ValueError, OSError, httpx.HTTPError) as exc:
-                errors.append(f"cropcanon:{type(exc).__name__}")
+                errors.append(f"cropcanon:{cc_sink.topic}:{type(exc).__name__}")
         return DaemonTickReport(
             deliveries=deliveries,
+            cropcanon_budget=budget_reports,
             ok=len(errors) == 0,
             timestamp=now.isoformat() if now is not None else utc_now_iso(),
             carsi_window={

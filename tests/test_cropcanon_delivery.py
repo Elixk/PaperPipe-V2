@@ -12,7 +12,7 @@ import pymupdf
 import pytest
 
 from paperpipe.core.config import load_config
-from paperpipe.core.models import CandidatePaper, TopicCreate
+from paperpipe.core.models import CandidatePaper, PaperRecord, TopicCreate
 from paperpipe.pipeline import PaperPipeService
 
 
@@ -326,3 +326,220 @@ def test_new_window_recovers_oa_after_restart(delivery, monkeypatch, initial_url
         assert len(recovered) == 1 and recovered[0].status == "archived" and not recovered[0].error_code
         assert replay().run_topic("cane", **opts).skipped_existing == 1
         assert calls == (["/expired.pdf"] if initial_url else []) + ["/recovered.pdf"]
+
+
+def test_delivery_channel_whitelist_parity_between_db_and_sink(tmp_path):
+    from paperpipe.core.config import load_config
+    from paperpipe.core.models import classify_delivery_channel, is_approved_delivery_channel
+    from paperpipe.sinks.cropcanon_files import CropCanonFileSink, CropCanonTargetConfig
+
+    cfg = load_config(tmp_path / "chan_parity")
+    cfg.ensure_dirs()
+    svc = PaperPipeService(cfg)
+    svc.db.upsert_topic(TopicCreate(slug="cane", name="Sugarcane"))
+
+    channels = [
+        ("oa:direct_url", "public_oa"),
+        ("scansci:CrossrefPage", "public_oa"),
+        ("chrome_oa", "public_oa"),
+        ("direct", "public_oa"),
+        ("enriched_oa", "public_oa"),
+        ("carsi", "institutional"),
+        ("carsi:browser:Springer", "institutional"),
+        ("webvpn", "institutional"),
+        ("webvpn:gxu", "institutional"),
+        ("ezproxy", "institutional"),
+        ("ezproxy:inst", "institutional"),
+        ("institutional:browser:Elsevier", "institutional"),
+        ("", "disallowed"),
+        ("unknown_source", "disallowed"),
+        ("scihub:mirror", "disallowed"),
+    ]
+    pdf_bytes = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
+    for idx, (ch, expected_kind) in enumerate(channels):
+        assert classify_delivery_channel(ch) == expected_kind
+        cand = CandidatePaper(doi=f"10.5555/ch-{idx}", title=f"Paper {idx}")
+        rec, _ = svc.db.upsert_candidate(cand, "cane")
+        p_path = cfg.library_dir / rec.canonical_id / "paper.pdf"
+        p_path.parent.mkdir(parents=True, exist_ok=True)
+        p_path.write_bytes(pdf_bytes)
+        svc.db.update_download_state(
+            rec.canonical_id,
+            status="archived",
+            download_channel=ch,
+            pdf_path=str(p_path),
+            sha256=hashlib.sha256(pdf_bytes).hexdigest(),
+            size_bytes=len(pdf_bytes),
+        )
+
+    for allow_inst in (False, True):
+        cands = svc.db.delivery_candidates(
+            "cropcanon-file:test", "cane", now=2_000_000_000, limit=50,
+            allow_institutional=allow_inst, retry_failed=False,
+        )
+        got_channels = {p.download_channel for p in cands}
+        expected_channels = {
+            ch for ch, _ in channels if is_approved_delivery_channel(ch, allow_institutional=allow_inst)
+        }
+        assert got_channels == expected_channels
+
+        # Sink.push must also reject disallowed/unapproved channels consistently
+        sink = CropCanonFileSink(
+            cfg,
+            svc.db,
+            target=CropCanonTargetConfig(
+                topic="cane", kb_id="kb-test", base_url="http://127.0.0.1:29522",
+                api_key="k-test", allow_institutional=allow_inst,
+            ),
+        )
+        for p in svc.db.list_papers(topic_slug="cane", limit=50):
+            if not is_approved_delivery_channel(p.download_channel, allow_institutional=allow_inst):
+                with pytest.raises(ValueError, match="Not an approved delivery channel"):
+                    sink.push(p)
+
+
+def test_multi_topic_cropcanon_targets_json_and_daily_cap(tmp_path):
+    from paperpipe.core.config import load_config
+
+    cfg = load_config(tmp_path / "multi_target")
+    cfg.ensure_dirs()
+    (cfg.root_dir / "config").mkdir(parents=True, exist_ok=True)
+    binding = tmp_path / "binding.json"
+    binding.write_text(json.dumps({"kb": "kb-cane", "key": "secret-cane-key"}), encoding="utf-8")
+    targets_json = cfg.root_dir / "config" / "cropcanon_targets.json"
+    targets_json.write_text(
+        json.dumps(
+            {
+                "base_url": "http://127.0.0.1:29522",
+                "targets": [
+                    {
+                        "topic": "cane-daily",
+                        "kb_id": "kb-cane",
+                        "api_key_file": str(binding),
+                        "api_key_json_field": "key",
+                        "allow_institutional": True,
+                        "daily_cap": 1,
+                    },
+                    {
+                        "topic": "pcc-topic",
+                        "kb_id": "kb-pcc",
+                        "api_key_env": "TEST_PCC_KEY",
+                        "allow_institutional": False,
+                        "daily_cap": 5,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen: list[tuple[str, str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append((req.method, req.url.path, req.headers.get("X-API-Key", "")))
+        if req.method == "POST":
+            kb = req.url.path.split("/")[4]
+            return receipt(id=f"doc-{kb}", knowledge_base_id=kb)
+        doc_id = req.url.path.rsplit("/", 1)[-1]
+        kb = doc_id.removeprefix("doc-")
+        return receipt("completed", id=doc_id, knowledge_base_id=kb)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TEST_PCC_KEY", "secret-pcc-key")
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            svc = PaperPipeService(cfg, client=client)
+            svc.db.upsert_topic(TopicCreate(slug="cane-daily", name="Sugarcane"))
+            svc.db.upsert_topic(TopicCreate(slug="pcc-topic", name="Point Cloud"))
+
+            def _archive_pdf(topic: str, doi: str, ch: str) -> PaperRecord:
+                rec, _ = svc.db.upsert_candidate(CandidatePaper(doi=doi, title=f"Sugarcane {doi}"), topic)
+                p = cfg.library_dir / rec.canonical_id / "paper.pdf"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with pymupdf.open() as doc:
+                    for i in range(2):
+                        pg = doc.new_page()
+                        pg.insert_text((40, 50), f"Sugarcane research {doi} page {i + 1} " + "text " * 50)
+                        pg.insert_image(
+                            pymupdf.Rect(0, 100, 150, 250),
+                            pixmap=pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 150, 150), 0),
+                        )
+                    doc.save(p)
+                raw = p.read_bytes()
+                svc.db.update_download_state(
+                    rec.canonical_id, status="archived", download_channel=ch,
+                    pdf_path=str(p), sha256=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw),
+                )
+                return svc.db.get_paper(rec.canonical_id)
+
+            _archive_pdf("cane-daily", "10.5555/c1", "carsi")
+            _archive_pdf("cane-daily", "10.5555/c2", "scansci:CrossrefPage")
+            _archive_pdf("pcc-topic", "10.5555/p1", "direct")
+
+            sinks = svc.cropcanon_sinks()
+            assert [s.topic for s in sinks] == ["cane-daily", "pcc-topic"]
+
+            # Day 1: cane-daily daily_cap=1 admits first paper (carsi) and defers second with daily_limit
+            day1 = 1_765_785_600  # 2025-12-15 16:00 CST
+            out_cane = sinks[0].drain(limit=10, now=day1)
+            assert len(out_cane) == 2
+            assert out_cane[0].status == "parsing"
+            assert out_cane[1].status == "pending" and out_cane[1].detail == "daily_limit"
+
+            # Readback GET for already-uploaded doc MUST still finish ready despite daily_cap reached!
+            restarted_sink = PaperPipeService(cfg, client=client).cropcanon_files("cane-daily")
+            out_readback = restarted_sink.drain(limit=10, now=day1 + 60)
+            assert len(out_readback) == 1 and out_readback[0].status == "ready"
+            assert restarted_sink.budget_usage(day1 + 60)["used"] == 1
+
+            # Second topic routes to its own KB with its own API key
+            out_pcc = sinks[1].drain(limit=10, now=day1)
+            assert len(out_pcc) == 1 and out_pcc[0].status == "parsing"
+            assert ("POST", "/api/v1/knowledge-bases/kb-cane/knowledge/file", "secret-cane-key") in seen
+            assert ("POST", "/api/v1/knowledge-bases/kb-pcc/knowledge/file", "secret-pcc-key") in seen
+
+
+def test_verify_body_guard_and_daemon_file_lock(tmp_path):
+    from paperpipe.core.config import load_config
+    from paperpipe.ops.daemon import PaperPipeDaemon, _try_nonblocking_file_lock
+    from paperpipe.sinks.cropcanon_files import verify_cropcanon_pdf_body
+
+    def _pdf(pages: list[str]) -> bytes:
+        with pymupdf.open() as doc:
+            for txt in pages:
+                pg = doc.new_page()
+                pg.insert_text((40, 50), txt)
+            return doc.tobytes()
+
+    paper = PaperRecord(
+        canonical_id="doi_10.5555_cane_body",
+        doi="10.5555/cane.2026.01",
+        title="Sugarcane Canopy Yield Estimation via Multispectral UAV",
+    )
+    filler = "Detailed sugarcane agronomic experimental results and yield calibration. " * 8
+    assert verify_cropcanon_pdf_body(
+        paper, _pdf([f"{paper.title}\nDOI: {paper.doi}\n{filler}", filler]), keywords=("sugarcane", "甘蔗")
+    ) == "ok"
+    assert verify_cropcanon_pdf_body(paper, _pdf(["Only one cover page " + filler])) == "body_mismatch"
+    assert verify_cropcanon_pdf_body(
+        paper, _pdf([f"This is a preprint\n{paper.title}\n{paper.doi}\n{filler}", filler])
+    ) == "nonfinal_version"
+    assert verify_cropcanon_pdf_body(
+        paper, _pdf([f"Supplementary Material\nTable S1\n{filler}", filler])
+    ) == "supplementary_pdf"
+    assert verify_cropcanon_pdf_body(
+        paper, _pdf([f"Unrelated wheat paper\nDOI: 10.5555/other\n{filler.replace('sugarcane', 'wheat')}", filler.replace("sugarcane", "wheat")]),
+        keywords=("sugarcane", "甘蔗"),
+    ) == "body_mismatch"
+
+    # Cross-process non-blocking daemon lock skips overlapping ticks cleanly
+    cfg = load_config(tmp_path / "daemon_lock")
+    cfg.ensure_dirs()
+    svc = PaperPipeService(cfg)
+    lock_file = cfg.db_path.parent / ".daemon.lock"
+    daemon = PaperPipeDaemon(svc.db, cfg, service=svc, lock_path=lock_file)
+    with _try_nonblocking_file_lock(lock_file) as held:
+        assert held is True
+        rep = daemon.tick()
+        assert rep.ok is True and rep.skipped_locked is True
+    rep2 = daemon.tick()
+    assert rep2.ok is True and rep2.skipped_locked is False

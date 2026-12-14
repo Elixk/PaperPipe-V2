@@ -374,22 +374,42 @@ def cmd_mcp(
 @app.command("cropcanon-sync")
 def cmd_cropcanon_sync(
     home: str | None = typer.Option(None, "--home"),
+    topic: str | None = typer.Option(None, "--topic", help="Restrict sync to one configured topic slug"),
     limit: int = typer.Option(10, "--limit", min=1, max=100),
     dry_run: bool = typer.Option(False, "--dry-run"),
     retry_failed: bool = typer.Option(False, "--retry-failed"),
 ) -> None:
     """Transfer or recheck a bounded batch of archived PDFs, without fetching new papers."""
     try:
-        sink = _svc(home).cropcanon_files()
+        svc = _svc(home)
+        sinks = svc.cropcanon_sinks(topic_slug=topic)
+        if not sinks:
+            sinks = [svc.cropcanon_files(topic_slug=topic)]
         if dry_run:
-            candidates = sink.due(now=int(time.time()), limit=limit, retry_failed=retry_failed)
-            typer.echo(json.dumps({"dry_run": True, "selected": len(candidates),
-                                   "bytes": sum(p.size_bytes for p in candidates), "sink": sink.name}))
+            now_ts = int(time.time())
+            plans = []
+            for sink in sinks:
+                candidates = sink.due(now=now_ts, limit=limit, retry_failed=retry_failed)
+                plans.append(
+                    {
+                        "topic": sink.topic,
+                        "kb_id": sink.kb,
+                        "selected": len(candidates),
+                        "bytes": sum(p.size_bytes for p in candidates),
+                        "sink": sink.name,
+                    }
+                )
+            if len(plans) == 1:
+                typer.echo(json.dumps({"dry_run": True, **plans[0]}))
+            else:
+                typer.echo(json.dumps({"dry_run": True, "targets": plans}))
             return
-        results = sink.drain(limit=limit, retry_failed=retry_failed)
+        results = []
+        for sink in sinks:
+            results.extend(sink.drain(limit=limit, retry_failed=retry_failed))
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
-    ok = all(item.ok for item in results)
+    ok = all(item.ok or item.detail in {"daily_limit", "delivery_paused"} for item in results)
     typer.echo(json.dumps({"ok": ok, "deliveries": [item.model_dump() for item in results]}))
     if not ok:
         raise typer.Exit(1)
@@ -399,7 +419,8 @@ def cmd_cropcanon_sync(
 def cmd_daemon(
     once: bool = typer.Option(True, "--once/--loop"),
     home: str | None = typer.Option(None, "--home"),
-    cropcanon: bool = typer.Option(False, "--cropcanon", help="Run only the bound topic and its PDF deliveries"),
+    cropcanon: bool = typer.Option(False, "--cropcanon", help="Run only bound CropCanon topics and their PDF deliveries"),
+    topic: str | None = typer.Option(None, "--topic", help="Restrict daemon CropCanon run to one topic slug"),
     limit: int = typer.Option(10, "--limit", min=1, max=100),
 ) -> None:
     """Run CARSI-window-aware scheduled paper collection daemon."""
@@ -407,12 +428,24 @@ def cmd_daemon(
 
     svc = _svc(home)
     try:
-        delivery = svc.cropcanon_files() if cropcanon else None
-        if delivery and svc.db.get_topic(delivery.topic) is None:
-            raise ValueError("CROPCANON_TOPIC not found")
+        deliveries = None
+        if cropcanon:
+            deliveries = svc.cropcanon_sinks(topic_slug=topic)
+            if not deliveries:
+                deliveries = [svc.cropcanon_files(topic_slug=topic)]
+            for d in deliveries:
+                if svc.db.get_topic(d.topic) is None:
+                    raise ValueError(f"CROPCANON_TOPIC {d.topic!r} not found")
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
-    daemon = PaperPipeDaemon(svc.db, svc.cfg, service=svc, cropcanon=delivery, download_limit=limit)
+    daemon = PaperPipeDaemon(
+        svc.db,
+        svc.cfg,
+        service=svc,
+        cropcanon=deliveries,
+        download_limit=limit,
+        lock_path=svc.cfg.db_path.parent / ".daemon.lock",
+    )
     while True:
         report = daemon.tick()
         typer.echo(json.dumps(report.model_dump(), ensure_ascii=False, indent=2))

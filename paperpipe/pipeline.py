@@ -48,7 +48,7 @@ from .screening.llm import LLMScreener
 from .screening.rules import RulePreFilter
 from .sinks.base import BaseSink
 from .sinks.cropcanon import CropCanonSink
-from .sinks.cropcanon_files import CropCanonFileSink
+from .sinks.cropcanon_files import CropCanonFileSink, load_cropcanon_targets
 from .sinks.ragflow import RAGFlowSink
 
 DOMESTIC_CN_MATRIX_ENTRIES = [
@@ -472,15 +472,25 @@ class PaperPipeService:
     def resume_topic_downloads(
         self, topic_slug: str, *, limit: int, now: datetime | None, allow_institutional: bool,
     ) -> list[PaperRecord]:
-        """Drain earlier pages even when today's discovery is no longer due."""
+        """Drain earlier pages and resume deferred_window papers once CARSI window opens."""
         topic = self.db.get_topic(topic_slug)
         if not topic or not topic.enabled or limit <= 0:
             return []
         pending = []
-        if allow_institutional and self.window_guard.evaluate(now).allowed:
+        window_open = self.window_guard.evaluate(now).allowed
+        if allow_institutional and window_open:
             pending = self.db.list_papers(topic_slug=topic_slug, status="deferred_window", limit=limit)
         pending.extend(self.db.list_papers(topic_slug=topic_slug, status="queued", limit=limit - len(pending)))
-        return [self._download_record(p, now=now, allow_institutional=allow_institutional)[0] for p in pending]
+        if not pending:
+            return []
+        batch_ctx = self.router.browser_session("carsi") if (allow_institutional and window_open) else None
+        if batch_ctx is not None:
+            batch_ctx.__enter__()
+        try:
+            return [self._download_record(p, now=now, allow_institutional=allow_institutional)[0] for p in pending]
+        finally:
+            if batch_ctx is not None:
+                batch_ctx.__exit__(None, None, None)
 
     def import_v1_library(self, library_dir: Path | str | None = None) -> dict[str, Any]:
         return import_v1_library(library_dir or self.cfg.library_dir, self.db)
@@ -515,7 +525,16 @@ class PaperPipeService:
             return export_zotero_json(papers)
         raise ValueError(f"Unsupported citation export format: {fmt}")
 
-    def cropcanon_files(self) -> CropCanonFileSink:
+    def cropcanon_sinks(self, topic_slug: str | None = None) -> list[CropCanonFileSink]:
+        targets = load_cropcanon_targets(self.cfg)
+        if topic_slug is not None:
+            targets = [t for t in targets if t.topic == topic_slug]
+        return [CropCanonFileSink(self.cfg, self.db, self._client, target=t) for t in targets]
+
+    def cropcanon_files(self, topic_slug: str | None = None) -> CropCanonFileSink:
+        sinks = self.cropcanon_sinks(topic_slug=topic_slug)
+        if sinks:
+            return sinks[0]
         return CropCanonFileSink(self.cfg, self.db, self._client)
 
     def sync_paper(self, canonical_id: str, sink_name: str, *, force: bool = False) -> dict[str, Any]:
@@ -526,6 +545,9 @@ class PaperPipeService:
         if name == "ragflow":
             sink: BaseSink = RAGFlowSink(db=self.db, cfg=self.cfg.sinks, client=self._client)
         elif name == "cropcanon":
+            matching = self.cropcanon_sinks(topic_slug=rec.topic_slug)
+            if matching:
+                return matching[0].push(rec, force=force).model_dump()
             if self.cfg.sinks.cropcanon_kb_id or self.cfg.sinks.cropcanon_topic:
                 return self.cropcanon_files().push(rec, force=force).model_dump()
             sink = CropCanonSink(db=self.db, cfg=self.cfg.sinks, client=self._client)

@@ -88,6 +88,38 @@ def is_chinese_text(text: str | None) -> bool:
     return bool(text and _CJK_RE.search(text))
 
 
+PUBLIC_OA_CHANNEL_EXACT: frozenset[str] = frozenset({"chrome_oa", "direct", "enriched_oa"})
+PUBLIC_OA_CHANNEL_PREFIXES: tuple[str, ...] = ("oa:", "scansci:")
+INSTITUTIONAL_CHANNEL_EXACT: frozenset[str] = frozenset({"carsi", "webvpn", "ezproxy"})
+INSTITUTIONAL_CHANNEL_PREFIXES: tuple[str, ...] = ("carsi:", "webvpn:", "ezproxy:", "institutional:")
+
+
+def classify_delivery_channel(
+    channel: str | None,
+) -> Literal["public_oa", "institutional", "disallowed"]:
+    """Classify a paper's ``download_channel`` for CropCanon file delivery."""
+    raw = str(channel or "").strip()
+    if not raw:
+        return "disallowed"
+    if raw in PUBLIC_OA_CHANNEL_EXACT or raw.startswith(PUBLIC_OA_CHANNEL_PREFIXES):
+        return "public_oa"
+    if raw in INSTITUTIONAL_CHANNEL_EXACT or raw.startswith(INSTITUTIONAL_CHANNEL_PREFIXES):
+        return "institutional"
+    return "disallowed"
+
+
+def is_approved_delivery_channel(
+    channel: str | None, *, allow_institutional: bool = False
+) -> bool:
+    """Return True if ``channel`` is permitted for CropCanon delivery under policy."""
+    kind = classify_delivery_channel(channel)
+    if kind == "public_oa":
+        return True
+    if kind == "institutional":
+        return bool(allow_institutional)
+    return False
+
+
 def is_chinese_doi(doi: str | None) -> bool:
     d = canonicalize_doi(doi)
     if not d:

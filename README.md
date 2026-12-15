@@ -1,6 +1,6 @@
 # PaperPipe-V2
 
-项目交付与运维文档：[完整开发演进记录](docs/DEVELOPMENT_RECORD.md) · [生产部署与运维手册](docs/ops/OPERATIONS_AND_MAINTENANCE_MANUAL.md) · [运维与台账总索引](docs/ops/README.md) · [上游 MIT 同步门禁](docs/UPSTREAM_SYNC.md)。
+项目交付与运维文档：[现网运行与直接交接说明](docs/ops/RUNTIME_STATUS_AND_HANDOVER.md) · [完整开发演进记录](docs/DEVELOPMENT_RECORD.md) · [生产部署与运维手册](docs/ops/OPERATIONS_AND_MAINTENANCE_MANUAL.md) · [运维与台账总索引](docs/ops/README.md) · [上游 MIT 同步门禁](docs/UPSTREAM_SYNC.md)。
 
 接入 CropCanon 新版文件接口：[发送端配置与验收](docs/records/cropcanon-integration.md) · [给 CropCanon agent 的完整提示词](docs/records/cropcanon-agent-prompt.md)。
 

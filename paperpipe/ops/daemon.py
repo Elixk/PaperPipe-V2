@@ -28,7 +28,7 @@ from paperpipe.core.models import (
 )
 from paperpipe.core.scheduler import CarsiWindowGuard
 from paperpipe.sinks.base import BaseSink
-from paperpipe.sinks.cropcanon_files import CropCanonFileSink
+from paperpipe.sinks.cropcanon_files import CropCanonFileSink, matches_title_keywords
 
 logger = logging.getLogger(__name__)
 
@@ -260,13 +260,19 @@ class PaperPipeDaemon:
             for topic in due_topics:
                 bound_sink = cropcanon_by_topic.get(topic.slug)
                 try:
+                    run_kwargs: dict[str, Any] = {}
+                    if bound_sink is not None:
+                        run_kwargs["allow_institutional"] = bound_sink.institutional
+                        if bound_sink.title_keywords:
+                            kws = bound_sink.title_keywords
+                            run_kwargs["candidate_filter"] = lambda c, _kws=kws: matches_title_keywords(c.title, _kws)
                     run = self.service.run_topic(
                         topic.slug,
                         limit=eff_limit,
                         trigger="daemon",
                         sinks=self.sinks,
                         now=now,
-                        **({"allow_institutional": bound_sink.institutional} if bound_sink else {}),
+                        **run_kwargs,
                     )
                     executed_topics.append(topic.slug)
                     runs_summary.append(run.model_dump())
@@ -282,12 +288,15 @@ class PaperPipeDaemon:
                 if bound_sink.topic in due_set or not any(t.slug == bound_sink.topic for t in topics):
                     continue
                 try:
-                    resumed = self.service.resume_topic_downloads(
-                        bound_sink.topic,
-                        limit=eff_limit,
-                        now=now,
-                        allow_institutional=bound_sink.institutional,
-                    )
+                    resume_kwargs: dict[str, Any] = {
+                        "limit": eff_limit,
+                        "now": now,
+                        "allow_institutional": bound_sink.institutional,
+                    }
+                    if bound_sink.title_keywords:
+                        kws = bound_sink.title_keywords
+                        resume_kwargs["title_filter"] = lambda p, _kws=kws: matches_title_keywords(p.title, _kws)
+                    resumed = self.service.resume_topic_downloads(bound_sink.topic, **resume_kwargs)
                     for record in resumed:
                         if record.status == "archived":
                             deferred_resumed.append(record.canonical_id)
@@ -460,9 +469,9 @@ class PaperPipeDaemon:
             try:
                 for item in cc_sink.drain(limit=eff_limit, now=eff_ts):
                     deliveries.append(item.model_dump())
-                    if not item.ok and item.detail not in {"daily_limit", "delivery_paused"}:
+                    if not item.ok and item.detail not in {"daily_limit", "oa_daily_limit", "delivery_paused"}:
                         errors.append(f"cropcanon:{item.canonical_id}:{item.detail}")
-                if cc_sink.daily_cap > 0:
+                if cc_sink.daily_cap > 0 or cc_sink.oa_daily_cap > 0:
                     budget_reports.append({"topic": cc_sink.topic, **cc_sink.budget_usage(eff_ts)})
             except (ValueError, OSError, httpx.HTTPError) as exc:
                 errors.append(f"cropcanon:{cc_sink.topic}:{type(exc).__name__}")

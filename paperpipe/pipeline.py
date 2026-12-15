@@ -470,17 +470,46 @@ class PaperPipeService:
         return updated, outcome
 
     def resume_topic_downloads(
-        self, topic_slug: str, *, limit: int, now: datetime | None, allow_institutional: bool,
+        self,
+        topic_slug: str,
+        *,
+        limit: int,
+        now: datetime | None,
+        allow_institutional: bool,
+        title_filter: Callable[[PaperRecord], bool] | None = None,
     ) -> list[PaperRecord]:
         """Drain earlier pages and resume deferred_window papers once CARSI window opens."""
         topic = self.db.get_topic(topic_slug)
         if not topic or not topic.enabled or limit <= 0:
             return []
-        pending = []
+        pool_limit = max(limit * 4, 20) if title_filter is not None else limit
+        raw_pending: list[PaperRecord] = []
         window_open = self.window_guard.evaluate(now).allowed
         if allow_institutional and window_open:
-            pending = self.db.list_papers(topic_slug=topic_slug, status="deferred_window", limit=limit)
-        pending.extend(self.db.list_papers(topic_slug=topic_slug, status="queued", limit=limit - len(pending)))
+            raw_pending = self.db.list_papers(
+                topic_slug=topic_slug, status="deferred_window", limit=pool_limit
+            )
+        raw_pending.extend(
+            self.db.list_papers(
+                topic_slug=topic_slug,
+                status="queued",
+                limit=max(0, pool_limit - len(raw_pending)),
+            )
+        )
+        pending: list[PaperRecord] = []
+        for cand in raw_pending:
+            if title_filter is not None and not title_filter(cand):
+                self.db.update_screening(
+                    cand.canonical_id,
+                    score=0.0,
+                    keep=False,
+                    reason="title_keywords_mismatch",
+                    tags=[],
+                )
+                continue
+            pending.append(cand)
+            if len(pending) >= limit:
+                break
         if not pending:
             return []
         batch_ctx = self.router.browser_session("carsi") if (allow_institutional and window_open) else None

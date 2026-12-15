@@ -409,7 +409,7 @@ def cmd_cropcanon_sync(
             results.extend(sink.drain(limit=limit, retry_failed=retry_failed))
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
-    ok = all(item.ok or item.detail in {"daily_limit", "delivery_paused"} for item in results)
+    ok = all(item.ok or item.detail in {"daily_limit", "oa_daily_limit", "delivery_paused"} for item in results)
     typer.echo(json.dumps({"ok": ok, "deliveries": [item.model_dump() for item in results]}))
     if not ok:
         raise typer.Exit(1)

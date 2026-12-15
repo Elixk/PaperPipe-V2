@@ -570,3 +570,195 @@ def test_loopback_transport_forces_identity_encoding_and_finishes_without_eof():
     assert seen_headers.get("accept-encoding") == "identity"
     assert seen_headers.get("connection") == "close"
     assert resp.status_code == 200 and resp.json()["data"]["id"] == "doc-1"
+
+
+def test_title_keywords_blocks_drifted_papers_at_both_queue_and_delivery_gate(tmp_path):
+    from paperpipe.sinks.cropcanon_files import (
+        CropCanonFileSink,
+        CropCanonTargetConfig,
+        matches_title_keywords,
+        verify_cropcanon_pdf_body,
+    )
+
+    cane_kws = ("sugarcane", "sugar cane", "saccharum", "甘蔗", "cana-de-açúcar", "cana de açúcar")
+    # Real drifted titles observed in production must be rejected even if PDF mentions sugarcane bagasse
+    drifted = [
+        "Bio-Polymers for Enhanced Oil Recovery in Mature Fields of the Niger Delta",
+        "Cuban Policosanol Raydel Improves Dyslipidemia in Zebrafish",
+        "Orally dissolving pH-responsive films for drug release",
+        "Rumen Fermentation and Nutrient Digestibility of Acacia saligna Diet",
+        "Total synthesis of hydroxycinnamoyloxy cyclopentane-2,3-diol",
+        "A digital twin platform for yeast biomass manufacturing",
+    ]
+    for title in drifted:
+        assert matches_title_keywords(title, cane_kws) is False
+
+    # Genuine sugarcane titles across English/Latin/Chinese/Portuguese must pass
+    genuine = [
+        "Sugarcane Leaf Disease Categorization with DenseNet201",
+        "Glyphosate tolerance in Saccharum officinarum hybrids",
+        "甘蔗黑穗病生防芽孢杆菌筛选与应用",
+        "Produtividade de cana-de-açúcar sob manejo irrigado",
+        "Sugar-cane yield prediction from UAV imagery",
+    ]
+    for title in genuine:
+        assert matches_title_keywords(title, cane_kws) is True
+
+    # Body mentions sugarcane bagasse, but title does not -> verify_cropcanon_pdf_body must reject as title_mismatch
+    with pymupdf.open() as doc:
+        for _ in range(2):
+            pg = doc.new_page()
+            pg.insert_text((40, 50), "Introduction: sugarcane bagasse was tested as an additive. " * 12)
+        raw = doc.tobytes()
+    drifted_paper = PaperRecord(
+        canonical_id="doi_10.64388_ire1726450",
+        doi="10.64388/ire1726450",
+        title=drifted[0],
+    )
+    assert verify_cropcanon_pdf_body(
+        drifted_paper, raw, title_keywords=cane_kws, keywords=cane_kws
+    ) == "title_mismatch"
+
+    # Pre-download queue filter must screen out drifted papers without downloading
+    cfg = load_config(tmp_path / "title_filter_queue")
+    cfg.ensure_dirs()
+    svc = PaperPipeService(cfg)
+    svc.db.upsert_topic(TopicCreate(slug="cane-daily", name="Sugarcane"))
+    d_rec, _ = svc.db.upsert_candidate(
+        CandidatePaper(doi="10.64388/ire1726450", title=drifted[0]), "cane-daily"
+    )
+    svc.db.update_download_state(d_rec.canonical_id, status="queued")
+
+    download_called = []
+    svc._download_record = lambda rec, **kw: (download_called.append(rec.canonical_id), (rec, None))[1]  # type: ignore[method-assign]
+    resumed = svc.resume_topic_downloads(
+        "cane-daily",
+        limit=5,
+        now=None,
+        allow_institutional=True,
+        title_filter=lambda p: matches_title_keywords(p.title, cane_kws),
+    )
+    assert resumed == []
+    assert download_called == []
+    assert svc.db.get_paper(d_rec.canonical_id).status == "screened_out"
+
+    # Delivery gate must quarantine drifted archived papers before POST and consume 0 daily budget
+    sink = CropCanonFileSink(
+        cfg,
+        svc.db,
+        target=CropCanonTargetConfig(
+            topic="cane-daily",
+            kb_id="kb-cane",
+            base_url="http://127.0.0.1:29522",
+            api_key="k-test",
+            allow_institutional=True,
+            daily_cap=20,
+            oa_daily_cap=10,
+            verify_body=True,
+            title_keywords=cane_kws,
+        ),
+    )
+    p_path = cfg.library_dir / d_rec.canonical_id / "paper.pdf"
+    p_path.parent.mkdir(parents=True, exist_ok=True)
+    with pymupdf.open() as doc:
+        for _ in range(2):
+            pg = doc.new_page()
+            pg.insert_text((40, 50), "sugarcane bagasse additive " * 25)
+            pg.insert_image(
+                pymupdf.Rect(0, 100, 150, 250),
+                pixmap=pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 150, 150), 0),
+            )
+        doc.save(p_path)
+    p_bytes = p_path.read_bytes()
+    svc.db.update_download_state(
+        d_rec.canonical_id,
+        status="archived",
+        download_channel="oa:direct_url",
+        pdf_path=str(p_path),
+        sha256=hashlib.sha256(p_bytes).hexdigest(),
+        size_bytes=len(p_bytes),
+    )
+    out = sink.push(svc.db.get_paper(d_rec.canonical_id), now=1_765_785_600)
+    assert out.status == "quarantined" and out.detail == "title_mismatch"
+    assert sink.budget_usage(1_765_785_600)["used"] == 0
+
+
+def test_oa_daily_cap_reserves_budget_for_institutional_carsi_papers(tmp_path):
+    from paperpipe.sinks.cropcanon_files import CropCanonFileSink, CropCanonTargetConfig
+
+    cfg = load_config(tmp_path / "oa_subcap")
+    cfg.ensure_dirs()
+    posted: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST":
+            posted.append(req.url.path)
+            return receipt(id=f"doc-{len(posted)}", knowledge_base_id="kb-cane")
+        return receipt("completed", id=req.url.path.rsplit("/", 1)[-1], knowledge_base_id="kb-cane")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        svc = PaperPipeService(cfg, client=client)
+        svc.db.upsert_topic(TopicCreate(slug="cane-daily", name="Sugarcane"))
+
+        def _add(doi: str, title: str, ch: str) -> PaperRecord:
+            rec, _ = svc.db.upsert_candidate(CandidatePaper(doi=doi, title=title), "cane-daily")
+            p = cfg.library_dir / rec.canonical_id / "paper.pdf"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with pymupdf.open() as doc:
+                for i in range(2):
+                    pg = doc.new_page()
+                    pg.insert_text((40, 50), f"{title}\nDOI: {doi}\nSugarcane page {i + 1} " + "data " * 40)
+                    pg.insert_image(
+                        pymupdf.Rect(0, 100, 150, 250),
+                        pixmap=pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 150, 150), 0),
+                    )
+                doc.save(p)
+            raw = p.read_bytes()
+            svc.db.update_download_state(
+                rec.canonical_id,
+                status="archived",
+                download_channel=ch,
+                pdf_path=str(p),
+                sha256=hashlib.sha256(raw).hexdigest(),
+                size_bytes=len(raw),
+            )
+            return svc.db.get_paper(rec.canonical_id)
+
+        oa1 = _add("10.5555/oa1", "Sugarcane OA Paper 1", "oa:direct_url")
+        oa2 = _add("10.5555/oa2", "Sugarcane OA Paper 2", "oa:zenodo_oa")
+        carsi1 = _add("10.1007/s12355-026-01849-6", "Sugarcane Streak Mosaic Virus in Sugar Tech", "carsi:sugar-tech")
+        carsi2 = _add("10.1186/s12870-026-10274-6", "Sugarcane Glyphosate Tolerance", "carsi:springer")
+
+        sink = CropCanonFileSink(
+            cfg,
+            svc.db,
+            client=client,
+            target=CropCanonTargetConfig(
+                topic="cane-daily",
+                kb_id="kb-cane",
+                base_url="http://127.0.0.1:29522",
+                api_key="k-test",
+                allow_institutional=True,
+                daily_cap=3,
+                oa_daily_cap=1,
+                verify_body=True,
+                title_keywords=("sugarcane", "saccharum", "甘蔗"),
+            ),
+        )
+        day1 = 1_765_785_600
+        # First exhaust the 1 OA slot directly; second OA hits oa_daily_limit while BOTH CARSI papers still upload!
+        r_oa1 = sink.push(oa1, now=day1)
+        assert r_oa1.status == "parsing"
+        r_oa2 = sink.push(oa2, now=day1)
+        assert r_oa2.status == "pending" and r_oa2.detail == "oa_daily_limit"
+
+        # Now drain remaining candidates: institutional papers must NOT be blocked by oa_daily_limit!
+        drained = sink.drain(limit=10, now=day1 + 5)
+        by_id = {d.canonical_id: d for d in drained}
+        assert by_id[carsi1.canonical_id].status == "parsing"
+        assert by_id[carsi2.canonical_id].status == "parsing"
+
+        usage = sink.budget_usage(day1 + 5)
+        assert usage["cap"] == 3 and usage["used"] == 3 and usage["remaining"] == 0
+        assert usage["oa_cap"] == 1 and usage["oa_used"] == 1 and usage["oa_remaining"] == 0
+        assert usage["institutional_used"] == 2

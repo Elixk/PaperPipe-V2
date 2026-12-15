@@ -25,6 +25,7 @@ from paperpipe.core.models import (
     PaperRecord,
     SyncRecord,
     canonicalize_doi,
+    classify_delivery_channel,
     is_approved_delivery_channel,
     utc_now_iso,
 )
@@ -91,13 +92,46 @@ def _read_private_secret(path: Path, *, json_field: str = "") -> str:
     return raw
 
 
+def matches_title_keywords(title: str | None, title_keywords: tuple[str, ...] | list[str]) -> bool:
+    """Return True if ``title`` matches at least one configured title keyword (word-boundary for ASCII)."""
+    cleaned_kws = [str(k).strip() for k in (title_keywords or ()) if str(k).strip()]
+    if not cleaned_kws:
+        return True
+    norm_title = unicodedata.normalize("NFKC", title or "")
+    if not norm_title.strip():
+        return False
+    low_title = norm_title.casefold()
+    for kw in cleaned_kws:
+        norm_kw = unicodedata.normalize("NFKC", kw).casefold()
+        if all(ord(ch) < 128 for ch in norm_kw):
+            # Allow flexible space/hyphen separators and trailing plural 's' for ASCII phrases
+            parts = [re.escape(p) for p in re.split(r"[\s\-]+", norm_kw) if p]
+            if not parts:
+                continue
+            pat = r"\b" + r"[\s\-‐‑–]+".join(parts) + r"s?\b"
+            if re.search(pat, low_title):
+                return True
+        else:
+            # CJK or accented Latin phrases (e.g. "甘蔗", "cana-de-açúcar")
+            if norm_kw in low_title:
+                return True
+            if "-" in norm_kw or " " in norm_kw:
+                parts = [re.escape(p) for p in re.split(r"[\s\-]+", norm_kw) if p]
+                if parts and re.search(r"[\s\-‐‑–]+".join(parts), low_title):
+                    return True
+    return False
+
+
 def verify_cropcanon_pdf_body(
     paper: PaperRecord,
     raw: bytes,
     *,
+    title_keywords: tuple[str, ...] = (),
     keywords: tuple[str, ...] = (),
 ) -> str:
     """Validate that ``raw`` is a genuine multi-page final paper body suitable for CropCanon."""
+    if title_keywords and not matches_title_keywords(paper.title, title_keywords):
+        return "title_mismatch"
     if is_supplementary_pdf_bytes(raw):
         return "supplementary_pdf"
     try:
@@ -150,7 +184,9 @@ class CropCanonTargetConfig:
     api_key: str
     allow_institutional: bool = False
     daily_cap: int = 0
+    oa_daily_cap: int = 0
     verify_body: bool = False
+    title_keywords: tuple[str, ...] = ()
     body_keywords: tuple[str, ...] = ()
     pause_file: str = ""
 
@@ -209,6 +245,9 @@ def load_cropcanon_targets(cfg: PaperPipeConfig) -> list[CropCanonTargetConfig]:
                         raise ValueError("Inline api_key requires 0600 permissions on cropcanon_targets.json")
                 key = str(item["api_key"]).strip()
 
+            title_keywords = tuple(
+                str(k).strip() for k in (item.get("title_keywords") or []) if str(k).strip()
+            )
             keywords = tuple(
                 str(k).strip() for k in (item.get("body_keywords") or []) if str(k).strip()
             )
@@ -224,7 +263,9 @@ def load_cropcanon_targets(cfg: PaperPipeConfig) -> list[CropCanonTargetConfig]:
                     api_key=key,
                     allow_institutional=bool(item.get("allow_institutional", False)),
                     daily_cap=max(0, int(item.get("daily_cap") or 0)),
+                    oa_daily_cap=max(0, int(item.get("oa_daily_cap") or 0)),
                     verify_body=bool(item.get("verify_body", False)),
+                    title_keywords=title_keywords,
                     body_keywords=keywords,
                     pause_file=pause_file,
                 )
@@ -236,6 +277,7 @@ def load_cropcanon_targets(cfg: PaperPipeConfig) -> list[CropCanonTargetConfig]:
         return []
     key = os.environ.get(dst.cropcanon_api_key_env, "").strip()
     daily_cap = max(0, int(os.environ.get("CROPCANON_DAILY_CAP", "0") or 0))
+    oa_daily_cap = max(0, int(os.environ.get("CROPCANON_OA_DAILY_CAP", "0") or 0))
     verify_body = _parse_bool_env("CROPCANON_VERIFY_BODY", default=False)
     return [
         CropCanonTargetConfig(
@@ -245,6 +287,7 @@ def load_cropcanon_targets(cfg: PaperPipeConfig) -> list[CropCanonTargetConfig]:
             api_key=key,
             allow_institutional=dst.cropcanon_allow_institutional,
             daily_cap=daily_cap,
+            oa_daily_cap=oa_daily_cap,
             verify_body=verify_body,
         )
     ]
@@ -307,7 +350,9 @@ class CropCanonFileSink(BaseSink):
         api_key: str | None = None,
         target: CropCanonTargetConfig | None = None,
         daily_cap: int | None = None,
+        oa_daily_cap: int | None = None,
         verify_body: bool | None = None,
+        title_keywords: tuple[str, ...] | None = None,
         body_keywords: tuple[str, ...] | None = None,
         pause_file: Path | str | None = None,
     ):
@@ -351,6 +396,13 @@ class CropCanonFileSink(BaseSink):
         else:
             self.daily_cap = max(0, int(os.environ.get("CROPCANON_DAILY_CAP", "0") or 0))
 
+        if oa_daily_cap is not None:
+            self.oa_daily_cap = max(0, int(oa_daily_cap))
+        elif target is not None:
+            self.oa_daily_cap = max(0, int(target.oa_daily_cap))
+        else:
+            self.oa_daily_cap = max(0, int(os.environ.get("CROPCANON_OA_DAILY_CAP", "0") or 0))
+
         if verify_body is not None:
             self.verify_body = bool(verify_body)
         elif target is not None:
@@ -358,6 +410,11 @@ class CropCanonFileSink(BaseSink):
         else:
             self.verify_body = _parse_bool_env("CROPCANON_VERIFY_BODY", default=False)
 
+        self.title_keywords = (
+            tuple(title_keywords)
+            if title_keywords is not None
+            else (target.title_keywords if target is not None else ())
+        )
         self.body_keywords = (
             tuple(body_keywords)
             if body_keywords is not None
@@ -379,7 +436,7 @@ class CropCanonFileSink(BaseSink):
     def budget_usage(self, now: int | None = None) -> dict[str, Any]:
         ts = int(time.time()) if now is None else now
         day_cst = datetime.fromtimestamp(ts, BEIJING_TZ).strftime("%Y-%m-%d")
-        return self.db.daily_delivery_usage(day_cst, self.kb, self.daily_cap)
+        return self.db.daily_delivery_usage(day_cst, self.kb, self.daily_cap, oa_cap=self.oa_daily_cap)
 
     def due(
         self,
@@ -483,23 +540,37 @@ class CropCanonFileSink(BaseSink):
             rec.status, rec.detail = "pending", "delivery_paused"
             rec.retry_at = eff_now + 300
             return False
+        if self.title_keywords and not matches_title_keywords(paper.title, self.title_keywords):
+            rec.status, rec.detail = "quarantined", "title_mismatch"
+            return False
         if self.verify_body:
             body_verdict = verify_cropcanon_pdf_body(
-                paper, raw, keywords=self.body_keywords
+                paper,
+                raw,
+                title_keywords=self.title_keywords,
+                keywords=self.body_keywords,
             )
             if body_verdict != "ok":
                 rec.status, rec.detail = "quarantined", body_verdict
                 return False
-        if self.daily_cap > 0:
+        if self.daily_cap > 0 or self.oa_daily_cap > 0:
             cst_dt = datetime.fromtimestamp(eff_now, BEIJING_TZ)
             day_cst = cst_dt.strftime("%Y-%m-%d")
-            if not self.db.reserve_daily_delivery_budget(
-                day_cst, self.kb, paper.canonical_id, paper.sha256, self.daily_cap
-            ):
+            channel_kind = classify_delivery_channel(paper.download_channel)
+            budget_verdict = self.db.reserve_daily_delivery_budget(
+                day_cst,
+                self.kb,
+                paper.canonical_id,
+                paper.sha256,
+                self.daily_cap,
+                channel_kind=channel_kind,
+                oa_cap=self.oa_daily_cap,
+            )
+            if budget_verdict != "ok":
                 next_midnight = (cst_dt + timedelta(days=1)).replace(
                     hour=0, minute=0, second=0, microsecond=0
                 )
-                rec.status, rec.detail = "pending", "daily_limit"
+                rec.status, rec.detail = "pending", budget_verdict
                 rec.retry_at = int(next_midnight.timestamp())
                 return False
         return True

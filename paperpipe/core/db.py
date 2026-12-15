@@ -183,6 +183,7 @@ CREATE TABLE IF NOT EXISTS cropcanon_daily_budget (
     kb_id TEXT NOT NULL,
     canonical_id TEXT NOT NULL,
     content_sha256 TEXT NOT NULL DEFAULT '',
+    channel_kind TEXT NOT NULL DEFAULT 'public_oa',
     reserved_at TEXT NOT NULL,
     PRIMARY KEY (day_cst, kb_id, canonical_id)
 );
@@ -249,6 +250,9 @@ class PaperPipeDB:
             "sync_records": [
                 ("retry_at", "INTEGER NOT NULL DEFAULT 0"),
                 ("failures", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+            "cropcanon_daily_budget": [
+                ("channel_kind", "TEXT NOT NULL DEFAULT 'public_oa'"),
             ],
         }
         for table, cols in migrations.items():
@@ -1000,7 +1004,13 @@ class PaperPipeDB:
                      AND (s.canonical_id IS NULL OR s.content_sha256<>p.sha256
                           OR (s.status IN ('pending','parsing') AND s.retry_at<=?)
                           OR (? AND s.status IN ('failed','quarantined')))
-                   ORDER BY CASE WHEN s.remote_document_id<>'' AND s.content_sha256=p.sha256 THEN 0 ELSE 1 END,
+                   ORDER BY CASE WHEN s.remote_document_id<>'' AND s.content_sha256=p.sha256 THEN 0
+                                 WHEN p.download_channel GLOB 'carsi:*'
+                                      OR p.download_channel GLOB 'webvpn:*'
+                                      OR p.download_channel GLOB 'ezproxy:*'
+                                      OR p.download_channel GLOB 'institutional:*'
+                                      OR p.download_channel IN ('carsi', 'webvpn', 'ezproxy') THEN 1
+                                 ELSE 2 END,
                             CASE WHEN s.retry_at>0 THEN s.retry_at ELSE strftime('%s',p.created_at)+0 END,
                             p.canonical_id LIMIT ?""",
                 (sink, topic, readback_only, allow_institutional, sink, now, now, retry_failed, limit),
@@ -1011,21 +1021,33 @@ class PaperPipeDB:
             if is_approved_delivery_channel(p.download_channel, allow_institutional=allow_institutional)
         ]
 
-    def daily_delivery_usage(self, day_cst: str, kb_id: str, cap: int) -> dict[str, Any]:
-        """Return Beijing-day CropCanon upload budget usage for one knowledge base."""
+    def daily_delivery_usage(
+        self, day_cst: str, kb_id: str, cap: int, *, oa_cap: int = 0
+    ) -> dict[str, Any]:
+        """Return Beijing-day CropCanon upload budget usage (total + OA/institutional split)."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) FROM cropcanon_daily_budget WHERE day_cst=? AND kb_id=?",
+                """SELECT COUNT(*) AS total,
+                          SUM(CASE WHEN channel_kind='public_oa' THEN 1 ELSE 0 END) AS oa_used,
+                          SUM(CASE WHEN channel_kind='institutional' THEN 1 ELSE 0 END) AS inst_used
+                   FROM cropcanon_daily_budget WHERE day_cst=? AND kb_id=?""",
                 (day_cst, kb_id),
             ).fetchone()
-            used = int(row[0] if row else 0)
+            used = int((row["total"] if row else 0) or 0)
+            oa_used = int((row["oa_used"] if row else 0) or 0)
+            inst_used = int((row["inst_used"] if row else 0) or 0)
         eff_cap = max(0, int(cap))
+        eff_oa_cap = max(0, int(oa_cap))
         return {
             "day": day_cst,
             "kb_id": kb_id,
             "cap": eff_cap,
             "used": used,
             "remaining": max(0, eff_cap - used) if eff_cap > 0 else -1,
+            "oa_cap": eff_oa_cap,
+            "oa_used": oa_used,
+            "oa_remaining": max(0, eff_oa_cap - oa_used) if eff_oa_cap > 0 else -1,
+            "institutional_used": inst_used,
         }
 
     def reserve_daily_delivery_budget(
@@ -1035,10 +1057,19 @@ class PaperPipeDB:
         canonical_id: str,
         content_sha256: str,
         cap: int,
-    ) -> bool:
-        """Atomically reserve one Beijing-day upload slot (idempotent per paper/day/KB)."""
-        if cap <= 0:
-            return True
+        *,
+        channel_kind: str = "public_oa",
+        oa_cap: int = 0,
+    ) -> str:
+        """Atomically reserve one Beijing-day upload slot.
+
+        Returns ``"ok"``, ``"daily_limit"`` (total cap reached), or
+        ``"oa_daily_limit"`` (public OA sub-cap reached while institutional slots remain).
+        """
+        eff_cap = max(0, int(cap))
+        eff_oa_cap = max(0, int(oa_cap))
+        if eff_cap <= 0 and not (channel_kind == "public_oa" and eff_oa_cap > 0):
+            return "ok"
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
@@ -1046,21 +1077,26 @@ class PaperPipeDB:
                 (day_cst, kb_id, canonical_id),
             ).fetchone()
             if existing:
-                return True
-            used = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM cropcanon_daily_budget WHERE day_cst=? AND kb_id=?",
-                    (day_cst, kb_id),
-                ).fetchone()[0]
-            )
-            if used >= cap:
-                return False
+                return "ok"
+            row = conn.execute(
+                """SELECT COUNT(*) AS total,
+                          SUM(CASE WHEN channel_kind='public_oa' THEN 1 ELSE 0 END) AS oa_used
+                   FROM cropcanon_daily_budget WHERE day_cst=? AND kb_id=?""",
+                (day_cst, kb_id),
+            ).fetchone()
+            used_total = int((row["total"] if row else 0) or 0)
+            used_oa = int((row["oa_used"] if row else 0) or 0)
+            if eff_cap > 0 and used_total >= eff_cap:
+                return "daily_limit"
+            if channel_kind == "public_oa" and eff_oa_cap > 0 and used_oa >= eff_oa_cap:
+                return "oa_daily_limit"
             conn.execute(
-                """INSERT INTO cropcanon_daily_budget (day_cst, kb_id, canonical_id, content_sha256, reserved_at)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (day_cst, kb_id, canonical_id, content_sha256, utc_now_iso()),
+                """INSERT INTO cropcanon_daily_budget
+                   (day_cst, kb_id, canonical_id, content_sha256, channel_kind, reserved_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (day_cst, kb_id, canonical_id, content_sha256, channel_kind, utc_now_iso()),
             )
-            return True
+            return "ok"
 
     def claim_delivery(self, rec: SyncRecord, now: int, retry_failed: bool) -> tuple[SyncRecord, bool]:
         """Reserve one transfer across CLI and daemon processes. Never hold SQLite during HTTP."""

@@ -62,7 +62,7 @@
 - 早期通过独立隔离模块 [`paperpipe/ops/cane_daily.py`](../paperpipe/ops/cane_daily.py) 验证了 `mac2` → `linux5` 受控 SSH 隧道（`local.paperpipe.cropcanon`，`127.0.0.1:29522` → `linux5:19522`）纯 OA 推送闭环（详见 [`docs/records/cropcanon-integration.md`](records/cropcanon-integration.md)）。
 - 现已完成**主 `PaperPipe-V2` 实例正式对接与平滑切流（`0661a6f` → `037296f`）**：
   - 在 [`models.py`](../paperpipe/core/models.py)、[`db.py`](../paperpipe/core/db.py) 与 [`cropcanon_files.py`](../paperpipe/sinks/cropcanon_files.py) 统一了 `download_channel` 白名单（公开合法通道：`oa:*` / `scansci:*` / `chrome_oa` / `direct` / `enriched_oa`；受控机构通道：`carsi` / `carsi:*` / `webvpn` / `webvpn:*` / `ezproxy` / `ezproxy:*` / `institutional:*`）；
-  - 新增 `config/cropcanon_targets.json` 多 Topic → 多知识库映射（只读引用 `0600` 密钥文件，零明文入库）、SQLite `cropcanon_daily_budget` 北京时间自然日上传上限（`CAP=20` 跨重启持久化）、`verify_cropcanon_pdf_body()` 终稿正文质检（拦截封面页/预印本/补充材料/非主题 PDF）及 `_LoopbackJsonTransport`（强制 `Accept-Encoding: identity` 防止回环隧道 EOF 挂起）；
+  - 新增 `config/cropcanon_targets.json` 多 Topic → 多知识库映射（只读引用 `0600` 密钥文件，零明文入库）、SQLite `cropcanon_daily_budget` 北京时间自然日上传上限（总上限 `daily_cap=20`，其中公开 OA 子上限 `oa_daily_cap=10`，固定为白天 CARSI 正刊预留至少 10 个当日配额且优先排班）、`title_keywords` 双层标题强匹配（在发现/续抓阶段与投递闸门同步拦下标题不含甘蔗的主题漂移论文）、`verify_cropcanon_pdf_body()` 终稿正文质检及 `_LoopbackJsonTransport`（强制 `Accept-Encoding: identity` 防止回环隧道 EOF 挂起）；
   - `PaperPipeDaemon` 支持多目标 CropCanon 推送、跨进程非阻塞锁 `.daemon.lock` 与 `CarsiWindowGuard` 协同（`07:00–23:00 CST` 跑 OA + CARSI，夜间仅跑 OA 与回传并自动延后付费篇次日 07:00 续抓）；`mac2` 已由 **`local.paperpipe.daemon`**（Aqua / 每 300s）正式接管并安全卸载归档旧版 `local.paperpipe.cane-daily`。
 
 ### 2.4 阶段四：广西大学全类资源整合、MIT 上游吸收与 CARSI 体验对齐 V1（`c072d57` → `550aeb3`）

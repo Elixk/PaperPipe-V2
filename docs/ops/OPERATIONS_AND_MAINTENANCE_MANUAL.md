@@ -62,7 +62,7 @@
 | `~/Documents/rag/PaperPipe-V2/config/llm.json` | 非敏感配置文件 | 存放 `<LLM_BASE_URL>`、`model`、`keychain_service`（严禁写入明文 API Key） |
 | macOS Keychain（`paper-download-llm-api-key`） | 加密凭据 | 主工作台 LLM API Key（代码亦支持环境变量 `AI_API_KEY` / `PAPERPIPE_API_KEY`） |
 | `~/.config/paperpipe-v2/openalex.key` | `0600` 受限文件 | OpenAlex API Key（供 `v2` 与 `cane-daily` 提升发现与 Content 配额） |
-| `~/Documents/rag/PaperPipe-V2/config/cropcanon_targets.json` | `0600` 多库映射 | 绑定 `topic_slug -> kb_id`（只读引用 `binding.json` 中的 `key`、`allow_institutional: true`、`daily_cap: 20`、`verify_body: true`） |
+| `~/Documents/rag/PaperPipe-V2/config/cropcanon_targets.json` | `0600` 多库映射 | 绑定 `topic_slug -> kb_id`（只读引用 `binding.json` 中 `key`、`allow_institutional: true`、`daily_cap: 20`、`oa_daily_cap: 10` 为白天 CARSI 预留配额、`title_keywords` 标题强过滤 + `verify_body: true`） |
 | `~/.config/paperpipe-v2/cane-daily/` | `71 MiB`（历史只读备份） | 已退役旧 `cane-daily` 的历史库与 `binding.json` 凭据源文件（`0600`），保留勿删 |
 | `~/.config/paperpipe-v2/backups/` | 历史切换备份 | 保留升级前快照（含 `before-c9d4a1b/` 数据库与旧代码备份） |
 

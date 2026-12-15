@@ -1,6 +1,6 @@
 # PaperPipe-V2 完整开发演进与交付记录文档
 
-> **文档日期**：`2026-12-15` ｜ **代码基线**：`main @ 037296f`（主实例已切换接入 CropCanon 并同步至 `mac2`）  
+> **文档日期**：`2026-12-15` ｜ **代码基线**：`main @ 0705289`（主实例已切换接入 CropCanon 并启用标题强过滤与无日上限节流策略）  
 > **目标读众**：接手项目的研发、运维与科研团队成员  
 > **配套手册**：[`docs/ops/OPERATIONS_AND_MAINTENANCE_MANUAL.md`](ops/OPERATIONS_AND_MAINTENANCE_MANUAL.md) · [`docs/ops/README.md`](ops/README.md) · [`docs/UPSTREAM_SYNC.md`](UPSTREAM_SYNC.md)
 
@@ -62,7 +62,7 @@
 - 早期通过独立隔离模块 [`paperpipe/ops/cane_daily.py`](../paperpipe/ops/cane_daily.py) 验证了 `mac2` → `linux5` 受控 SSH 隧道（`local.paperpipe.cropcanon`，`127.0.0.1:29522` → `linux5:19522`）纯 OA 推送闭环（详见 [`docs/records/cropcanon-integration.md`](records/cropcanon-integration.md)）。
 - 现已完成**主 `PaperPipe-V2` 实例正式对接与平滑切流（`0661a6f` → `037296f`）**：
   - 在 [`models.py`](../paperpipe/core/models.py)、[`db.py`](../paperpipe/core/db.py) 与 [`cropcanon_files.py`](../paperpipe/sinks/cropcanon_files.py) 统一了 `download_channel` 白名单（公开合法通道：`oa:*` / `scansci:*` / `chrome_oa` / `direct` / `enriched_oa`；受控机构通道：`carsi` / `carsi:*` / `webvpn` / `webvpn:*` / `ezproxy` / `ezproxy:*` / `institutional:*`）；
-  - 新增 `config/cropcanon_targets.json` 多 Topic → 多知识库映射（只读引用 `0600` 密钥文件，零明文入库）、SQLite `cropcanon_daily_budget` 北京时间自然日上传上限（总上限 `daily_cap=20`，其中公开 OA 子上限 `oa_daily_cap=10`，固定为白天 CARSI 正刊预留至少 10 个当日配额且优先排班）、`title_keywords` 双层标题强匹配（在发现/续抓阶段与投递闸门同步拦下标题不含甘蔗的主题漂移论文）、`verify_cropcanon_pdf_body()` 终稿正文质检及 `_LoopbackJsonTransport`（强制 `Accept-Encoding: identity` 防止回环隧道 EOF 挂起）；
+  - 新增 `config/cropcanon_targets.json` 多 Topic → 多知识库映射（只读引用 `0600` 密钥文件，零明文入库）、可选 SQLite `cropcanon_daily_budget` 日上限与 `oa_daily_cap` 机构配额预留能力（线上 `cane-daily` 现设为 `daily_cap=0` / `oa_daily_cap=0` 无日上限，靠每 5 分钟 `--limit 3` 节流与 `CarsiWindowGuard` 平滑控速）、`title_keywords` 双层标题强匹配（在发现/续抓阶段与投递闸门同步拦下标题不含甘蔗的主题漂移论文）、`verify_cropcanon_pdf_body()` 终稿正文质检及 `_LoopbackJsonTransport`（强制 `Accept-Encoding: identity` 防止回环隧道 EOF 挂起）；
   - `PaperPipeDaemon` 支持多目标 CropCanon 推送、跨进程非阻塞锁 `.daemon.lock` 与 `CarsiWindowGuard` 协同（`07:00–23:00 CST` 跑 OA + CARSI，夜间仅跑 OA 与回传并自动延后付费篇次日 07:00 续抓）；`mac2` 已由 **`local.paperpipe.daemon`**（Aqua / 每 300s）正式接管并安全卸载归档旧版 `local.paperpipe.cane-daily`。
 
 ### 2.4 阶段四：广西大学全类资源整合、MIT 上游吸收与 CARSI 体验对齐 V1（`c072d57` → `550aeb3`）
@@ -132,7 +132,7 @@
 | **人大复印报刊资料** | `rdfybk.com` | **0 点击免密登录**（自动填校 + 自动放行「信息发布」属性页） |
 | **超星发现 / 汇雅电子书** | `fsso.zhizhen.com` | **0 点击免密登录** |
 | **中文核心期刊采编直采** | 《智慧农业(中英文)》玛格泰克模板 | 12 页合法 PDF（2.07 MB）→ **24,601 字符中文 Markdown（0 个 `\ufffd` 乱码）** |
-| **主实例 CropCanon 自动推送与切流** | `local.paperpipe.daemon`（`cane-daily` → `51ed73b6-...`） | 新入库甘蔗论文 `10.5281/zenodo.25044938`（`oa:zenodo_oa`，`sha256` 前 12 位 `151b9858b7fd`）首次 `HTTP 200` → 12 秒回读 **`ready`**（`doc_id: 20f94e43-c83d-40c8-b60f-5d31e8d37aea`）→ 重放 `HTTP 409 duplicate_file`（同 ID 且 `created_at` 不变）→ CropCanon `hybrid-search` 直接命中；`CarsiWindowGuard` 实测窗外延后付费篇至 07:00 CST；旧 `local.paperpipe.cane-daily` 已停用归档 |
+| **主实例 CropCanon 自动推送与切流** | `local.paperpipe.daemon`（`cane-daily` → `51ed73b6-...`） | OA 论文 `10.5281/zenodo.25044938`（`20f94e43-...`）及今晨 07:00 CARSI 抓回的 *Sugar Tech*（`10.1007/s12355-026-01849-6` → `4f937f05-d1b8-4cbf-9663-85477bb53bd6`）与 *BMC Plant Biology*（`10.1186/s12870-026-10274-6` → `9b036895-a1f7-4c8c-86e8-0e1c9953ef03`）均全链路 `HTTP 200` → **`ready`**；2 篇漂移论文被 `title_keywords` 拦截为 `quarantined / title_mismatch`（0 上传）；`409 duplicate_file` 与 `hybrid-search` 实测通过；旧 `local.paperpipe.cane-daily` 已停用归档 |
 | **主工作台服务（`mac2:8766`）** | `local.paperpipe.v2`（Aqua LaunchAgent） | `HTTP 200`，`total_papers: 34`（全部 `archived`，`data/library` 232 MiB），`pending_auth_tasks: 0`，`api_key_available: true` |
 
 ---
